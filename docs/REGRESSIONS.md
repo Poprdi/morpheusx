@@ -20,6 +20,16 @@ live coverage.
 | RB-0004 | hal `import_uefi_map` divide-by-zero | `descriptor_size == 0` must early-return before `map_size / descriptor_size` | `morpheus-hal-x86_64/tests/regression_import_uefi_map.rs` | WORKTREE | PINNED |
 | RB-0005 | libmorpheus `surface_map` errno window | must reject the full errno window `[-4095,-1]` via `is_error`, not a narrower `[-256,-1]` check, so a mid-range errno is never handed back as a surface pointer | - | WORKTREE | DEFER: `libmorpheus` sets `[lib] test = false` (its `#[panic_handler]` collides with std under `cargo test`) and `surface_map` issues a real `syscall` instruction with no host seam |
 | RB-0006 | xHCI bulk `configure_endpoints` | endpoint-context configuration for bulk IN/OUT during mass-storage bring-up | - | WORKTREE | DEFER: hardware path (xHCI MMIO); covered only by the qemu/real-hw e2e harness, no host unit seam |
+| RB-0007 | helix free-before-commit | blocks freed by overwrite/unlink/rename-over must stay allocated until the superblock that stops referencing them is durable, else a crash exposes reused blocks under a committed file | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0008 | helix `rename(p, p)` | renaming a file onto itself must be a no-op, not free and tombstone it | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0009 | helix silent log rollback | a damaged record below the committed head must fail the mount, not end replay early | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0010 | helix snapshot pins | snapshot lsns and the versions they pin must survive remount and checkpoint, and unlink/rename-over must honor pins | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0011 | helix data checksum | extent data must be crc-verified on read; a flipped data byte is an error | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0012 | helix one-segment log | checkpoint must free log space even when the ring has a single segment | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0013 | helix checkpoint on a full disk | checkpoint must not need a contiguous free run or fresh blocks to let a full volume delete | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0014 | helix fragmented alloc leak | a fragmented allocation that runs out of space must release what it took | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0015 | helix superblock geometry | a checksum-valid superblock with impossible geometry must be rejected before use | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
+| RB-0016 | helix directory rename | a multi-record rename must not be split by a checkpoint | `helix/tests/regression_audit.rs` | WORKTREE | PINNED |
 
 ## notes
 
