@@ -179,6 +179,36 @@ In `morpheus-vmm`, on the virtio-over-PCI transport from rung 5.
 - Interrupts go through the transport: MSI-X when the guest enabled it,
   the legacy line otherwise.
 
+**Reset and drain (correction, review 2026-12-18).** The pump is this
+device's worker and has the same shape as the disk worker, so the reset and
+drain rules of rung 5 section 4.4 apply unchanged: a status write of 0 bumps
+the device generation under the VM lock and returns; the pump touches the
+guest's virtqueues and buffers only while it holds the device's DMA
+ownership token; a frame popped from the transmit queue or taken for the
+receive queue in an older generation is dropped and counted, never written to
+the guest or sent; the pump finishes the reset and only then lets the status
+read 0. In addition, the pump never holds the net state lock and the VM lock
+together, and never touches guest memory under the net state lock: frames
+cross between the guest port queue and the virtqueues outside it. Received
+and transmitted buffers are validated by the buffer rule of rung 5 4.4.
+
+- Invariant: after the status reads 0, no frame from before the reset is
+  written into guest memory, put on the wire or completed in the used ring;
+  no reset waits under the VM lock or the net state lock.
+- Real stimulus: the Debian guest takes its interface down and up and
+  unbinds and rebinds the virtio-net driver in a loop while a ping flood or
+  an `iperf`-style stream runs through it, with the host stack active.
+- Observable outcome: counters of resets, stale frames dropped and the
+  longest drain; ssh from the workstation still works after the loop; the
+  host stack keeps its address.
+- Negative control: a debug build without the generation check must show a
+  used-ring write after a reset in the host-side per-generation count; one
+  that drains under either lock must hang the loop, caught by the cell's
+  timeout.
+- Remaining prerequisite: the rung 5 reset protocol and worker threads, the
+  pump, the switch and the hook table.
+- Status: design only, not implemented, not tested.
+
 ## 5. Failure handling
 
 - A malformed or looping descriptor chain marks the device as needing reset

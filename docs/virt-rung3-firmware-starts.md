@@ -285,6 +285,11 @@ APIC is handled in the kernel and does not show up.
 A VM keeps running after `MORPHEUSX_BOOT_OK`, and the matrix script stops
 QEMU as soon as it sees that line. Cells gain a field naming the line to
 wait for, so a VM cell can wait for a `[VM]` line or a guest console line.
+Since the 2026-12-18 repair pass `MORPHEUSX_BOOT_OK` means core readiness
+only, and `qemu-assert.sh` already takes a repeatable `--require TEXT` that
+must appear in a complete line. `qemu-e2e.sh` can wait for another token
+with `--token`; `qemu-matrix.sh` still stops at `MORPHEUSX_BOOT_OK`, so the
+per-cell field is still to be built there.
 
 ## 4. Failure handling
 

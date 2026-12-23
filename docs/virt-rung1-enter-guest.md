@@ -74,6 +74,21 @@ silently.
 Reading the scheduler for this design turned up defects in today's kernel.
 They are fixed first, in every build, each as its own change with the existing
 matrix as the gate. Items 3 and 4 were added on 2026-12-17, while planning.
+Item 5 and the status lines were added on 2026-12-18, after a review pass.
+
+Status on 2026-12-18:
+
+| Item | Status |
+|---|---|
+| 1 stack hand-off | partly fixed: zombie-retirement subcase fixed in code; general case open |
+| 2 kernel thread cleanup | open, to be built |
+| 3 heap lock | open |
+| 4 reaping from the tick | superseded: runtime-fixed by removing reaping from the tick |
+| 5 timer call alignment | runtime-fixed |
+
+"Runtime-fixed" means fixed in the working tree and checked on a booted image
+under QEMU, failing before the fix and passing after. Rows are in
+`docs/REGRESSIONS.md`.
 
 1. **A preempted thread is released while its stack is still in use.** The
    timer interrupt runs on the stack of the thread it interrupted.
@@ -92,27 +107,112 @@ matrix as the gate. Items 3 and 4 were added on 2026-12-17, while planning.
    to get wrong. The old thread's page tables have the same problem: they stay
    loaded until after the lock is dropped, and another core may free them by
    then. The table switch therefore moves in front of the unlock.
+   Status: partly fixed. Fixed subcase, landed with the reaper change of
+   item 4 (no check exercises it on its own): a zombie switched away from
+   in a tick. Its outgoing interrupt frame lives on its own kernel stack
+   until `iretq`, and another core could claim and free that stack first.
+   Each core now keeps that zombie in a per-core `RETIRING` slot with
+   `running_on` set to this core until this core's next tick, so it cannot
+   be claimed before then (`tick.rs`). Still open: the general case. The
+   timer still runs on the interrupted thread's stack, a runnable thread is
+   still released before the handler leaves its stack, and CR3 is still
+   switched after the unlock (`context_switch.s:155-161`). The IST design
+   above remains the plan. Nothing has reproduced the general case yet.
 2. **Kernel threads cannot be cleaned up.** Nothing spawns one today, so this
    has never run. An exited kernel thread stays a zombie holding its slot
    (of 256) and its 128 KiB stack. Reaping it is worse: the reaper decides
    whether to free a thread's page tables by comparing them with whatever
-   table is loaded at that moment (`wait.rs:440-446`). Reap a kernel thread
-   while a user address space is loaded and the kernel's own top-level table
-   is freed. Kernel threads are therefore created detached and on the
-   recorded kernel table instead of the caller's, and the reaper never frees
-   the recorded kernel table.
+   table is loaded at that moment (`free_process_resources` in `wait.rs`).
+   Reap a kernel thread while a user address space is loaded and the
+   kernel's own top-level table is freed. Since the reaper change of item 4
+   finalization runs in whatever process context calls the deferred reaper,
+   including a user process in `wait`, so that is a normal case, not a rare
+   one. Kernel threads are therefore created detached and on the recorded
+   kernel table instead of the caller's, and the reaper never frees the
+   recorded kernel table. Status: open, to be built. Reaping a kernel thread
+   must go through the deferred reaper of item 4, never the tick.
 3. **The heap lock does not mask interrupts.** A thread preempted while
    allocating leaves the lock held. Whoever then allocates or frees with
-   interrupts off on that core, the spawn path or the reaper in the tick,
-   waits forever. The lock becomes one that masks interrupts.
-4. **Reaping from the tick is left to chance.** It runs when a counter shared
-   by all cores hits a multiple of 1024 on core 0, which on four cores may
-   never happen. Finished threads are then only cleaned up by the next spawn.
-   Core 0 counts its own ticks instead.
+   interrupts off on that core waits forever: the spawn path (it boxes the
+   process under the table lock) and any syscall, since syscalls run with
+   interrupts off for the whole dispatch. The tick no longer frees anything
+   (item 4), but that does not close this. The lock becomes one that masks
+   interrupts. Status: open.
+4. **Reaping from the tick.** Superseded. The old text said reaping from the
+   tick was left to chance (a shared counter hitting multiples of 1024 on
+   core 0). The real defect was worse: the tick reaped at all. It called
+   into storage reclaim, which takes `STORAGE_LOCK`, a spin lock whose
+   holders run with interrupts on and can be preempted, and it dropped heap
+   boxes and took the physical-memory and address-space locks, all from
+   interrupt context. With PID 0 preempted while holding `STORAGE_LOCK`, the
+   single-core tick spun forever with interrupts masked. The wait syscalls
+   had the same deadlock: they run with interrupts off and held the process
+   table lock, then the storage lock. Status: runtime-fixed. Evidence: the
+   black-box check "01 interrupted storage holder" failed before (an
+   interrupts-off lock spin outlasted its TSC window) and passes now.
+   The design that replaced it:
+   - The tick never reaps. It only sets atomic request flags.
+   - `claim_zombie()` runs under the process table lock. It consumes the
+     exit status exactly once and sets `reap_claimed`. The slot, and with it
+     the PID, stays occupied until finalization, so the PID cannot be
+     handed out again while storage (ephemeral mounts keyed by owner PID) or
+     page tables still refer to it.
+   - `reap_deferred()` runs only in process context: every pass of the PID 0
+     idle loop, spawn paths before they take the table lock, `wait`,
+     `try_wait` and `do_wait` after they unlock, `destroy_deferred_child`,
+     and `SYS_THREAD_DETACH`. One finalizer at a time (`REAPER_BUSY`).
+   - Storage is reclaimed by `storage::try_reap_process()`, which only
+     try-locks `STORAGE_LOCK` and never holds the process table lock while
+     doing so. A busy lock leaves `REAP_PENDING` set and the next call
+     retries, so reclamation is eventual, not immediate.
+   - Threads are finalized before their leader. A zombie still on a CPU
+     (including the `RETIRING` slot of item 1) is not claimable yet.
+   - Rule for interrupt context: it may not take any lock that a preemptible
+     holder can own. Today that covers `STORAGE_LOCK`, the heap lock (item 3)
+     and the physical-memory and address-space locks.
+5. **The timer called Rust on a misaligned stack.** `context_switch.s` called
+   `scheduler_tick` with rsp at 8 mod 16, against the Win64 ABI: the CPU
+   aligns to 16 and pushes a 40-byte frame, and the later `sub` of 0xA0 and
+   of 32 keep it at 8. Any compiled code that relies on alignment, such as
+   aligned SSE spills, could fault or corrupt. Now the handler keeps the
+   context pointer in rbx, aligns rsp down to 16, reserves the 32-byte
+   shadow space, passes the context in rcx and restores rsp from rbx after
+   the call. Interrupted ring 0 and ring 3 state are both saved from the
+   frame. `syscall_entry` was already aligned. Status: runtime-fixed.
+   Evidence: the black-box check "02 timer ABI" measured rsp mod 16 = 8
+   before (fail) and 0 after (pass), on the test image and on the normal
+   image with test features off.
 
 The proof is a stress test with no virtualization in it: many
 short-lived kernel threads and busy ones that keep checking a pattern on
 their own stack, on four cores, with free memory compared at the end.
+
+Correction (review 2026-12-18): the open items 1 (general case), 2 and 3.
+Status: design only, not implemented, not tested.
+
+- Invariant. Item 1: after a core drops the process table lock in the tick,
+  it touches neither the old thread's stack nor its page tables. Item 2: an
+  exited kernel thread's slot and stack are released through the deferred
+  reaper, and the recorded kernel top-level table is never freed, whatever
+  CR3 the finalizing context has loaded. Item 3: no context waits forever
+  on the heap lock because its holder was preempted on the same core.
+- Real stimulus. The thread selftest of plan Tasks 2 to 4 on a booted image
+  under QEMU/KVM, cells `smp1` and `smp4`: short-lived detached kernel
+  threads, a table fill, heap churn by preemptible threads while the boot
+  thread spawns, and pattern-checking threads half of them on their own
+  tables, with the hand-off window widened by a selftest-only delay.
+  Item 2 also needs a user process in `wait` while kernel threads exit, so
+  finalization runs with a user CR3 loaded.
+- Observable outcome. One serial line, `[SELFTEST] threads: ok` or
+  `[SELFTEST] FAIL threads: <phase>`, asserted with `qemu-assert.sh
+  --require`; a hang is a cell timeout, which is a failure. Leaks are
+  judged as in plan Task 2 (warm-up, recorded baseline, stated tolerance).
+- Negative control. Each phase is run against the unfixed kernel first and
+  must fail there: Task 2 Step 4, Task 3 Step 2, Task 4 Step 3. A phase
+  that passes before its fix is not evidence and must be strengthened.
+- Remaining prerequisite. `spawn_kernel_thread_arg`, the `selftest` feature,
+  `qemu-matrix.sh --suite/--only` with marker fields, and the per-core
+  timer stack. None exist today.
 
 ### 3.1 Feature gate and crates
 
@@ -135,15 +235,18 @@ pub trait Virt: Send + Sync {
     fn caps(&self) -> VirtCaps;
     /// build a canned toy vcpu; which toy is picked by `kind`.
     fn selftest_guest(&self, kind: u32) -> Result<SelftestGuest, VirtError>;
-    fn vcpu_destroy(&self, v: VcpuHandle);
-    fn vcpu_get_regs(&self, v: VcpuHandle, which: RegSet, out: &mut VcpuRegs);
-    fn vcpu_set_regs(&self, v: VcpuHandle, which: RegSet, regs: &VcpuRegs);
+    /// every call below rejects a stale handle with `BadHandle`.
+    fn vcpu_destroy(&self, v: VcpuHandle) -> Result<(), VirtError>;
+    fn vcpu_get_regs(&self, v: VcpuHandle, which: RegSet, out: &mut VcpuRegs)
+        -> Result<(), VirtError>;
+    fn vcpu_set_regs(&self, v: VcpuHandle, which: RegSet, regs: &VcpuRegs)
+        -> Result<(), VirtError>;
     /// run until the caller must look. a host interrupt ends the run with
     /// `VmExit::Interrupted`; this never holds the cpu against the host.
     /// call with interrupts on.
     fn vcpu_run(&self, v: VcpuHandle, exit: &mut VmExit) -> Result<(), VirtError>;
     /// accept the instruction that caused the exit and move past it.
-    fn vcpu_advance(&self, v: VcpuHandle, next_rip: u64);
+    fn vcpu_advance(&self, v: VcpuHandle, next_rip: u64) -> Result<(), VirtError>;
 }
 ```
 
@@ -153,7 +256,8 @@ kick (rung 7). Nothing above should need to change shape for them.
 
 Types, all plain data:
 
-- `VcpuHandle(u64)`: opaque, like `Pml4Handle`.
+- `VcpuHandle(u64)`: opaque to callers. Inside, a slot index and a
+  generation, never a raw address (see the ownership contract below).
 - `VirtCaps`: vendor, nested paging present, ASID count, guest physical
   address bits, 1 GiB pages.
 - `VcpuRegs`: the 16 general registers **in hardware encoding order**
@@ -197,7 +301,48 @@ it, and every call on it except destroy comes from that thread. The HAL does
 not lock it. This follows from keeping guest FPU state in the owner's save
 area: no other thread can reach it. Whoever wants something done to a vCPU
 posts a request and the owner carries it out; rungs 4, 7 and 8 are built that
-way. Destroy happens after the owner has stopped.
+way. Destroy normally happens after the owner has stopped; a destroy that
+races the owner is covered by the contract below.
+
+Correction (review 2026-12-18): vCPU handle, retirement and callback
+quiescence. The first plan draft made the handle the struct's address
+with a magic word. A stale handle then reads freed or reused memory, and a magic
+check cannot tell an old vCPU from a new one in the same page.
+Status: design only, not implemented, not tested.
+
+- Invariant. vCPUs live in a fixed HAL table. A handle is (slot index,
+  generation). Every call checks the generation against the slot under the
+  slot's lock before it touches vCPU state, and a mismatch is `BadHandle`
+  with no side effect. Destroy first bumps the generation, so every copy of
+  the old handle is stale from that instant, then retires the vCPU. Its
+  pages are freed, and the slot becomes reusable, only once both hold: no
+  core runs it (it is not between entry to `vcpu_run` and return), and no
+  exit handler, host interrupt, timer or kick callback still holds a
+  reference to it (a per-vCPU reference count is zero). Callbacks take that
+  reference through the same generation check, so a callback that loses
+  the race sees `BadHandle` and does nothing. A generation is never reused
+  within a boot; a slot whose generation would wrap is retired for good.
+- Real stimulus. An extra round in the Task 8 boot selftest on QEMU/KVM
+  with nested SVM, cells `virt-smp1` and `virt-smp4`: (1) destroy a toy,
+  create a new one that lands in the same slot, then call `vcpu_get_regs`,
+  `vcpu_set_regs`, `vcpu_advance`, `vcpu_run` and `vcpu_destroy` with the
+  old handle; (2) the boot thread destroys a toy 4 (`jmp $`) vCPU while its
+  owner thread is inside `vcpu_run` (on another core in `virt-smp4`). The
+  owner leaves on its next `Interrupted` exit.
+- Observable outcome. Each stale call returns `BadHandle` and the new
+  vCPU's registers are unchanged. In (2) destroy returns only after the
+  owner left `vcpu_run`, the owner's next call sees `BadHandle`, and the
+  pages are freed exactly once. One line `[VIRT] handles: ok stale=N`,
+  required by the cell; no `[MEM] CORRUPT`; the round A leak check holds.
+- Negative control. A selftest-only switch that skips the generation
+  compare must turn (1) into `[VIRT] FAIL handles: stale accepted`; one
+  that frees pages without waiting for quiescence, with freed pages
+  poisoned under `selftest`, must turn (2) into a FAIL or a crash. Both
+  are run once and must be seen failing.
+- Remaining prerequisite. Tasks 6 and 7 (trait and backend), kernel thread
+  cleanup (groundwork item 2), and the `virt` matrix suite. Rung 1 has no
+  timer, injection or kick callbacks: rungs 4 and 7 must each add a
+  stimulus where their callback races destroy.
 
 **`vcpu_run` is called with host interrupts on** and asserts it. Called with
 them off, the host interrupt that ended the guest is never served, every entry
@@ -355,14 +500,22 @@ New module `morpheus-kernel/src/vm/` under the feature.
   time later rests on it. The
   cell table has a fixed five-field shape today, so it gains fields for the
   CPU model, the memory size and expected marker lines.
-  `scripts/qemu-assert.sh` gains a repeatable option that requires a fixed
-  string, used for the `[VIRT]` pass lines, and a `[VIRT]` fail line counts
-  as a failure. Without usable KVM the cell reports skipped, not passed.
+  `scripts/qemu-assert.sh` already has the repeatable `--require TEXT`
+  (added 2026-12-18): TEXT must appear in a complete, newline-terminated
+  line, a truncated last line never counts, missing evidence exits 1 and a
+  usage error exits 2. The `[VIRT]` pass lines use it. Still to add: a
+  `[VIRT]` fail line counts as a failure. `MORPHEUSX_BOOT_OK` only says the
+  kernel core is ready; it is not a selftest or init verdict, so the marker
+  lines must be required explicitly. Without usable KVM the cell reports
+  skipped, not passed.
 - **Portability gates in CI. (call)** The three kernel portability greps
   exist only as a convention; no workflow runs them. This work leans on
   them, so they become a CI step now.
 - **Regression:** the four existing cells run against the `virt` build and
-  against the default build. The MSR helper refactor is verified by the
+  against the default build. Until 2026-12-18 the `smp4-usbkbd` cell passed
+  without a USB keyboard (the device was never checked, and phase 9 read
+  only the low half of a 64-bit xHCI BAR). `--device usb-kbd` is now
+  enforced, so a pass of that cell now means the keyboard was found. The MSR helper refactor is verified by the
   default build alone before anything else lands.
 
 ## 6. Risks and unknowns
@@ -386,6 +539,7 @@ New module `morpheus-kernel/src/vm/` under the feature.
 ## 7. Left to the builder
 
 - Exact field names and module split inside `virt/`.
-- How vCPU structs are stored behind the handle.
+- How vCPU structs are stored behind the handle, within the generation
+  and retirement contract of section 3.2.
 - The toy sources and how they are assembled.
 - Wording of the `[VIRT]` lines, as long as the assert script matches them.

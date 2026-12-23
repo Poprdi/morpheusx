@@ -49,11 +49,29 @@ Read from the tree on 2026-12-13. Each of these shapes the design.
   the same way.
 - A request that times out stays live in the device and still points at the
   shared bounce buffer, while the next request starts again at id 1. A late
-  completion can be taken for the new request's.
-- The virtio-blk driver's flush does nothing and reports success.
-- `STORAGE_LOCK` does not mask interrupts. It is safe today because syscalls
-  run with interrupts off. The process reaper takes it while holding the
-  process table lock, from the tick too.
+  completion can be taken for the new request's. The 2026-12-18 repair pass
+  did not change this: on a timeout the device may still own the DMA buffer,
+  and there is no abort or reset path.
+- The virtio-blk driver's flush did nothing and reported success when this
+  was written. Fixed in the 2026-12-18 repair pass and runtime-verified: it
+  submits `VIRTIO_BLK_T_FLUSH`, waits for that completion with a TSC timeout,
+  maps a device status other than OK to an I/O error (fsync returns -EIO),
+  and returns `Unsupported` when the device did not offer
+  `VIRTIO_BLK_F_FLUSH`. The same pass fixed units: virtio capacity and the
+  request sector field are always 512-byte units and the driver now converts;
+  AHCI transfer lengths follow the logical sector size. AHCI with 4 KiB
+  logical sectors could not be exercised on QEMU and is unverified. The early
+  boot clock (TSC rate 0, so every timeout was 0) and modern virtio
+  capability discovery were fixed in the same pass. `sync(2)` still ignores
+  per-mount errors.
+- `STORAGE_LOCK` does not mask interrupts, and its holders run with
+  interrupts on and can be preempted. When this was written the process
+  reaper took it from the tick while holding the process table lock. Since
+  the 2026-12-18 repair pass (runtime-verified) the tick no longer reaps:
+  reaping runs only in process context, and storage reclaim uses a try-lock
+  on `STORAGE_LOCK` outside the process table lock. A thread that spins on
+  the lock with interrupts off can still wait for a preempted holder, so
+  nothing on a VM path takes it.
 - If the ESP carries a `helix.img` with `/bin/init`, physical disks are not
   probed at all.
 - Nothing stops raw access to a device whose volume the host has mounted,
@@ -137,8 +155,11 @@ Landed first, each with the existing matrix as its gate.
    as two copies of one image do, the claim is refused.
 6. **Timeouts and flush.** After a timed-out request the disk is taken out of
    service and every later request on it fails, since the old one may still
-   complete into its buffer. virtio-blk gets a real flush, so a guest `fsync`
-   means something.
+   complete into its buffer. That buffer is quarantined: never reused or
+   freed until the host device has been reset. Not built yet. virtio-blk got
+   a real flush in the 2026-12-18 repair pass (section 2), so a host `fsync`
+   on it now means something; that is the host prerequisite for the guest
+   flush contract in 4.4.
 
 ### 4.2 PCI bus
 
@@ -177,7 +198,11 @@ ring structures in Rust, so the device side is written fresh in
 - **Queue.** Split virtqueue only. Reads the available ring, walks
   descriptor chains, writes the used ring, all through `GuestMem`. A chain
   is rejected if it is longer than the queue size, loops, points outside
-  guest RAM, or has a readable descriptor after a writable one.
+  guest RAM, or has a readable descriptor after a writable one. The ring
+  addresses the driver programs are checked the same way when the queue is
+  enabled. "Guest RAM" means the RAM regions of the rung 2 layout, checked
+  with overflow-checked arithmetic; the precise rule is the buffer contract
+  in 4.4.
 - **Transport.** Modern virtio over PCI: the common, notification,
   interrupt-status and device-specific regions in one BAR, the access window
   through configuration space that the specification requires, feature
@@ -214,13 +239,16 @@ ring structures in Rust, so the device side is written fresh in
 
   `GuestBuf` is a raw pointer and length into guest RAM. It is not a slice:
   the guest can write that memory at any moment, which Rust references do not
-  allow.
+  allow. Only the queue code creates one, from a range the buffer contract
+  below has accepted, and it may be used only while the worker holds the
+  device's DMA ownership token (see the worker below).
 - Two backends in the kernel glue:
   - `HostDisk`: owns the claimed device outright. Only its worker thread
-    touches it, so it needs no lock, and above all not `STORAGE_LOCK`. A
-    preemptible thread holding that lock would deadlock the host: its own
-    core's tick could wait for the process table while the reaper, holding
-    the table, waits for storage.
+    touches it, so it needs no lock, and above all not `STORAGE_LOCK`. That
+    lock's holders run with interrupts on and can be preempted, and a thread
+    spinning on it with interrupts off waits for them. When this was written
+    the tick also reaped and took it; that path is gone since the
+    2026-12-18 repair pass, the rest of the reason stands.
   - `RamDisk`: a read-only image in pages from the page allocator, used
     for the seed.
 - Data is copied once, between guest RAM and the disk's own bounce buffer.
@@ -229,12 +257,147 @@ ring structures in Rust, so the device side is written fresh in
   block is split. Linux sends requests of up to 1280 KiB, twenty host
   transfers; the worker stays preemptible between and during them.
 - Requests whose length is not a multiple of the device's sector size, or
-  that run past the end, complete with an I/O error.
+  that run past the end, complete with an I/O error; the exact rule is the
+  sector contract below.
+
+**Guest contracts (correction, review 2026-12-18).** Three contracts the
+device keeps towards the guest. The host side they rest on is the repair pass
+of section 2: sector units, a real virtio-blk flush with error propagation,
+and the fixed boot clock behind every timeout, all runtime-verified on the
+host's own fsync path. Per-disk DMA memory, the out-of-service rule of 4.1
+item 6 and more than one AHCI port are not built.
+
+- **Sectors.** The `sector` field of a request is always in 512-byte units,
+  whatever block size the device offers; the config capacity is likewise
+  backend bytes divided by 512. The byte offset is `sector * 512`, computed
+  with checked arithmetic. Offset and length must both be multiples of the
+  backend's logical sector size, and offset plus length must not exceed the
+  capacity; otherwise the request completes with `VIRTIO_BLK_S_IOERR` and
+  nothing is transferred. The backend LBA is the offset divided by the
+  backend's sector size. A device with 4096-byte backend sectors offers
+  `blk_size` 4096 and still counts `sector` in 512s.
+  - Invariant: no request reaches the backend at an LBA or length other than
+    the one its 512-byte offset and length name.
+  - Real stimulus: the Debian guest on a host virtio-blk disk with 512-byte
+    and, in a second cell, 4096-byte logical sectors; `dd` in the guest of
+    the last sector and of one sector past the end.
+  - Observable outcome: the guest's disk size in 512-byte units equals
+    backend bytes / 512; its logical block size equals the backend's; the
+    write-and-checksum test passes; the read past the end fails with an I/O
+    error; host counters of rejected requests by reason.
+  - Negative control: a debug build that passes `sector` to the backend as a
+    backend LBA (the bug the host driver had) must fail the 4096-byte cell
+    with a checksum or size mismatch; a host test with an unaligned offset
+    must see `VIRTIO_BLK_S_IOERR`.
+  - Remaining prerequisite: the device-side virtio and the worker; for an
+    AHCI backend, a 4 KiB logical-sector AHCI disk to test on, which QEMU
+    does not provide.
+  - Status: design only, not implemented, not tested.
+- **Guest buffers.** Every descriptor is validated before any byte moves:
+  its whole range lies in the RAM regions of the rung 2 layout, checked with
+  overflow-checked arithmetic. A range that spans two RAM regions is allowed
+  only where they are contiguous in guest-physical space. Any byte in a hole
+  (including 0xA_0000 to 0xB_FFFF below 2 MiB), in the firmware ROM, in the
+  PCI window, the LAPIC or IOAPIC pages, or beyond RAM rejects the chain;
+  the host block that may sit behind a hole does not count. The header is 16
+  device-readable bytes, data descriptors are readable for a write and
+  writable for a read, the status byte is the last descriptor and writable.
+  A rejected chain marks the device as needing reset (section 5).
+  - Invariant: the device never reads or writes guest-physical memory that
+    is not RAM, and never writes a device-readable buffer.
+  - Real stimulus: host tests with chains at every region edge; on the
+    target, a small guest test program (the inner MorpheusX or a test ROM)
+    that submits descriptors pointing at 0xA_0000, the LAPIC page, the PCI
+    window, past the end of RAM, and across the end of low RAM.
+  - Observable outcome: one `[VM]` line per rejected chain naming the
+    descriptor address and the reason; the device reports needing reset; the
+    host keeps running; per-reason counters.
+  - Negative control: a debug build with the check skipped. The host pages
+    behind the hole were zeroed at creation (rung 2); after the hostile run
+    the glue checks they are still zero and reports, and the cell must fail.
+  - Remaining prerequisite: rung 2 layout and `GuestMem`, the device-side
+    queue, the hostile guest test program.
+  - Status: design only, not implemented, not tested.
+- **Flush.** A guest `VIRTIO_BLK_T_FLUSH` completes with `VIRTIO_BLK_S_OK`
+  only after the backend's durability barrier was issued after every write
+  the device had completed when the flush was taken, and that barrier
+  returned success. The worker handles requests in order, so this holds by
+  doing the backend flush when the flush request is reached. A barrier that
+  fails or times out completes the flush with `VIRTIO_BLK_S_IOERR`; a write
+  that fails does the same. No error is turned into success anywhere on the
+  path. **(call)** `VIRTIO_BLK_F_FLUSH` is offered for every writable
+  backend, and a writable backend without a durability barrier is refused at
+  claim: a host virtio-blk disk that did not offer `VIRTIO_BLK_F_FLUSH`
+  returns `Unsupported`, and the device must not pretend. The read-only
+  `RamDisk` completes a flush with OK, since it holds no writes.
+  - Invariant: guest flushes completed OK never exceed host barriers that
+    succeeded, and every write completed before such a flush is durable when
+    the guest sees it.
+  - Real stimulus: the Debian guest writes a file and calls `fsync` on the
+    guest disk, then QEMU is killed (a power cut for the host); a second run
+    with an injected host flush error (for example QEMU's `blkdebug` on the
+    flush path of the host disk).
+  - Observable outcome: after the power cut, the image on the workstation
+    holds the data whose `fsync` returned 0; in the injected run the guest's
+    `fsync` returns an I/O error; host counters of guest flushes, host
+    barriers issued and host barriers that succeeded, printed on request.
+  - Negative control: a debug build that completes the guest flush before
+    (or without) the backend flush must fail the power-cut check or the
+    counter comparison; a run where the guest sees success after an injected
+    flush error is a failure.
+  - Remaining prerequisite: the host flush (done, section 2), the claim, the
+    worker and the device side, and the out-of-service rule for timeouts.
+  - Status: design only, not implemented, not tested.
 
 **The worker.** One kernel thread per device. It sleeps until a
 notification, drains the available ring, completes each request, and
 raises the interrupt once per batch. It blocks with the helper of rung 4, so
-a notification that races its going to sleep is not lost. A device reset waits for the worker to be idle.
+a notification that races its going to sleep is not lost.
+
+**Reset and drain (correction, review 2026-12-18).** The earlier rule, "a
+device reset waits for the worker to be idle", is wrong when the wait happens
+in the exit handler: the reset arrives as a guest write under the VM lock
+(the one device-model lock of rung 7 section 2, present from this rung on
+because the worker and the vCPU share device state), and the worker needs
+that lock to complete. Instead:
+
+- A guest write of 0 to the device status, or a VM reset or stop, bumps the
+  device's generation and marks it resetting, under the VM lock, and returns.
+  Nothing waits while holding the VM lock or any lock the worker needs.
+- Every request the worker pops carries the generation it was popped in.
+  The worker touches guest memory for the device (copying data in or out,
+  writing the used ring, raising the interrupt) only while it holds the
+  device's DMA ownership token: a holder count plus the generation it was
+  taken at, taken only if that generation is current and the device is not
+  resetting. Reset revokes the token by bumping the generation; the drain
+  then waits for the holder count to reach zero, outside every lock.
+- A host completion whose generation is not current is stale. It is dropped:
+  no copy into guest RAM, no used-ring entry, no interrupt; it is counted.
+  Host DMA never targets guest RAM, only the bounce buffer, which a timed-out
+  request leaves quarantined (4.1 item 6).
+- The worker itself finishes the reset once it holds no token: it clears the
+  queue state under the VM lock and only then lets the status read 0. The
+  specification has the driver wait for status 0 before it starts again, so
+  no vCPU blocks. VM stop waits for the worker thread to exit, on the
+  stopping thread and outside the VM lock, before guest RAM is freed.
+- Invariant: after the status reads 0, no pre-reset completion writes guest
+  memory, the used ring or raises an interrupt; no thread waits for the
+  worker while holding the VM lock; guest RAM is not freed while a token is
+  held.
+- Real stimulus: the Debian guest unbinds and rebinds its virtio-blk driver
+  in a loop while a write load runs, with the host disk throttled in QEMU so
+  requests are in flight at each reset; and rung 8's destroy-while-busy loop.
+- Observable outcome: counters of resets, stale completions dropped and the
+  longest drain; the write-and-checksum test after the loop; no stall.
+- Negative control: a debug build without the generation check must show a
+  used-ring write after a reset, caught by a host-side check that counts
+  used-ring writes per generation; a debug build that drains under the VM
+  lock must hang the loop, caught by the cell's timeout and the lost wake-up
+  detector.
+- Remaining prerequisite: worker threads, which need kernel-thread spawn and
+  reap (`spawn_kernel_thread` exists but is unused, and reaping is process
+  context only since the repair pass); the VM lock; the host timeout path.
+- Status: design only, not implemented, not tested.
 
 ### 4.5 ACPI
 
@@ -339,6 +502,9 @@ and Linux reads them.
   and by position, a staged root's source, a mounted disk, a duplicate GUID.
 - **Boot cell:** Debian to `login:`, a scripted login on the guest
   console, the write-and-checksum test, then `fsck` of the image.
+- **Guest contracts:** the cells named in 4.4: 512-byte and 4096-byte
+  backends, hostile buffers, the flush power cut and injected flush error,
+  and reset during I/O, each with its negative control.
 - **By hand:** one boot with MSI disabled on the guest kernel command
   line, entered at the grub prompt, to exercise the pin path.
 

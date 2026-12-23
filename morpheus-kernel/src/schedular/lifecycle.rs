@@ -262,6 +262,9 @@ pub(super) unsafe fn terminate_process_inner(proc: &mut Process, code: i32, term
     proc.exit_code = Some(code);
     proc.term_signal = term_signal;
     LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    if proc.detached {
+        super::wait::request_reap();
+    }
 
     puts("[SCHED] PID ");
     put_hex32(child_pid);

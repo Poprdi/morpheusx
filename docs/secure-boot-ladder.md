@@ -9,6 +9,14 @@ MorpheusX-specific target architecture lives in `secure-boot-morpheusx.md`.
 
 Companion research date: 2026-08-16. Sources cited inline.
 
+Correction (review 2026-12-18): this is a research document. Nothing in it
+is implemented or tested in MorpheusX. The host fixes made on 2026-12-18
+(timer entry stack alignment, tick-free process-context reaper, boot stack
+handoff in stage B4, block driver geometry and flush, xHCI BAR decode) do
+not touch secure boot. Corrections below tighten laws 3, 5, 6, 9 and 12 and the
+writable-state and update sections; the MorpheusX contracts with their
+test plans are in `secure-boot-morpheusx.md`.
+
 ---
 
 ## 1. Two primitives: verify and measure
@@ -61,6 +69,12 @@ keys live in NVRAM enforced by the very firmware being attacked. Free, hours of
 work, fully owner-owned. The highest rung on x86 where the owner holds all
 keys.
 
+Firmware gate: QEMU/OVMF ships test ("snakeoil") PK/KEK/db variable stores.
+A chain that passes there has shown its own logic, not that a given board's
+firmware enrolls custom keys, enforces db/dbx, or behaves in Setup Mode the
+same way. Each target board needs its own enrollment and rejection run
+(an unsigned and a wrongly-signed loader must both be refused).
+
 ### Rung 2 — TPM 2.0 measured boot + sealed secrets — owner-ownable
 
 Measures everything including the firmware itself (which Rung 1 cannot see).
@@ -71,6 +85,13 @@ sub-30-minute attacks; see pulsesecurity.co.nz, trmm.net/tpm-sniffing).
 Mitigation exists and should be non-optional in any new TPM driver: TPM2
 parameter encryption (salted sessions) plus cpHash-bound authorizations. fTPMs
 (in-CPU) have no sniffable bus.
+
+Update caveat: sealing to raw PCR values breaks on every legitimate update,
+because the new stage measures differently. Either seal through a policy
+the release key can re-authorize (TPM2_PolicyAuthorize) or reseal to the
+predicted values of the new stage before switching, and keep the old sealed
+blob until the old stage can no longer boot. swtpm shows the policy logic;
+it is not evidence for a hardware TPM's NV counters, endurance or bus.
 
 ### Rung 3 — Intel Boot Guard / AMD PSB — NOT owner-ownable
 
@@ -88,6 +109,10 @@ Dynamic launch (`GETSEC[SENTER]`) resets dynamic PCRs and measures a launch
 environment without trusting everything since power-on. Shrinks the TCB under
 rung-2 sealing. The SINIT ACM is Intel-signed: you rent that link. Niche for a
 hobby OS; noted for completeness.
+
+Vendor gate (rungs 3-4): Boot Guard and TXT are Intel; PSB and SKINIT are
+AMD, with different mechanisms. A result on one vendor is not evidence for
+the other, and nested virtualization under QEMU/KVM is not silicon.
 
 ### Rung 5 — ARM SoCs with owner-programmable fuses — the fully owner-owned rung
 
@@ -319,8 +344,21 @@ statement honestly degrades from "the owner signed these bytes offline" to
 authorized reset" — an online signer on the device is unavoidable for mutable
 state. **A log-structured FS is the best possible substrate**: every
 checkpoint already atomically publishes a new root, merkle maintenance rides
-the existing copy-on-write writes nearly free, and the checkpoint sequence
-number is a natural rollback counter.
+the existing copy-on-write writes nearly free.
+
+Correction (review 2026-12-18): two claims here were too strong. (1) A
+checkpoint is not the only publication point: log records written after the
+last checkpoint are replayed by recovery and are published state once their
+fsync returned. Authenticating only the checkpoint root lets an attacker
+edit or graft that replay suffix. Every published commit must be covered,
+e.g. a MAC chain over each commit record anchored at the checkpoint MAC.
+(2) The checkpoint sequence number is not a rollback counter by itself: an
+attacker restores an older authentic image together with its older
+sequence number. Freshness needs a counter outside the medium (TPM NV,
+RPMB) and a fixed write order under power loss: make the FS commit that
+carries counter + 1 durable first, then advance the counter; on mount accept
+counter or counter + 1 (and catch up), reject anything lower. Rollback
+within one counter epoch remains possible and must be stated.
 
 ---
 
@@ -361,6 +399,18 @@ software-only downgrade, unless an earlier stage write-protects the region
 before handoff. Universal semantics (TF-M): check
 `image.security_version >= counter` at verify time; bump only after the new
 image is confirmed good (bumping at first boot bricks A/B fallback).
+
+Correction (review 2026-12-18): "bump after confirmed good" is necessary but
+not sufficient. Bumping the counter to the new image's version also makes
+the previous slot unbootable, so a fault found later has no fallback. Keep
+the counter at or below the version of the oldest committed slot still
+retained as fallback; raise it further only when that slot is replaced, or
+by an explicit signed revocation that accepts the loss. The same holds for
+key rotation: the previous slot must keep a keyblock that still verifies
+under the stored root and min key_version, so keyblocks are per slot, never
+one shared file. The try counter must be decremented durably (written and
+flushed) before a trial slot is handed control, and an update must never
+overwrite the last confirmed slot while the running slot is still on trial.
 
 ---
 
@@ -414,24 +464,31 @@ constraints the MorpheusX design must satisfy:
    framing, length-checked, dumb — before any structured parser touches it.
    FIT's pre-verification DTB parsing is its most-exploited sin.
 3. **No fallback formats on the verified path.** Compile them out; runtime
-   gating of legacy paths is how CVE-2018-1000205 happened.
+   gating of legacy paths is how CVE-2018-1000205 happened. The same holds
+   for fallback *sources*: if the pinned root or init is missing or fails
+   verification, stop. Probing other devices or building an empty root is
+   a dev-mode feature, never part of the verified path.
 4. **Split by mutability.** Tiny frozen verifier + recovery; everything
    complex in A/B-updatable slots. Small enough to be finished is the only
    plausible "bug-free".
 5. **Two-level keys minimum**, offline root signing only keyblocks (key +
    version + usage flags), online data keys signing releases. Usage flags
-   prevent cross-mode signature replay.
+   prevent cross-mode signature replay. Keyblocks travel with their slot so
+   a rotation never makes the fallback slot unverifiable.
 6. **Rollback protection from day one** — signed monotone version in the
    manifest + counter in the most tamper-resistant storage available, ratcheted
-   only after confirmed-good boot, reset domain welded to the CPU's. U-Boot's
-   decade of "future work" here is the loudest warning.
+   only after confirmed-good boot and never above the oldest slot kept as
+   fallback, reset domain welded to the CPU's. Try counts are durable before
+   a trial boot. U-Boot's decade of "future work" here is the loudest
+   warning.
 7. **Authenticate or eliminate mutable boot state.** Slot-selection state:
    tiny, rigid, rewrite-atomic, unable to change what verification means.
    Never a scriptable environment.
 8. **Recovery is a first-class verified path** from the immutable region, its
    own (larger) key, physical-presence trigger, exempt from rollback.
 9. **Measure as well as verify** wherever a TPM exists; seal a canary;
-   encrypted TPM sessions from day one.
+   encrypted TPM sessions from day one. Seal through a policy that survives
+   an expected update (rung 2 caveat).
 10. **Honest chain breaks.** Developer/unlocked mode with physical presence,
     forced secret wipe, persistent warning — never silent weakening.
 11. **Be honest about the anchor.** Without a fused ROM -> first-stage check,
@@ -439,9 +496,11 @@ constraints the MorpheusX design must satisfy:
     secure boot. The rungs are additive; design so each can be slotted in
     beneath the chain without changing it.
 12. **For writable state**: merkle root per commit, device-held key
-    authenticates the root, monotonic counter bound into it. Static base
-    verified offline-signed; mutable overlay authenticated online. Do not try
-    to make one mechanism cover both.
+    authenticates every published commit (including log records that
+    recovery replays after the last checkpoint), monotonic counter outside
+    the medium bound into it, written after the commit it covers is
+    durable. Static base verified offline-signed; mutable overlay
+    authenticated online. Do not try to make one mechanism cover both.
 
 ---
 

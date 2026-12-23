@@ -28,7 +28,7 @@ item names the failure it would have caught.
 
 Two structural gaps dominate; everything else is secondary.
 
-1. **The kernel has zero host tests.** ~15.5k lines of arch-agnostic policy
+1. **The kernel has zero host tests.** (2026-08 snapshot, now stale: morpheus-kernel has a host test under `tests/` and is in the `cargo test-host` alias. Re-measure at task start; do not quote counts from this doc.) ~15.5k lines of arch-agnostic policy
    (scheduler, syscall dispatch, process/fd tables, VMA, pipe, readiness/epoll,
    poll) is only exercised by a full boot — yet the whole `morpheus-hal-api`
    trait decoupling was done precisely to make this layer host-testable. The
@@ -53,6 +53,13 @@ Two structural gaps dominate; everything else is secondary.
   corruption markers, no late panic, expected devices). Keep a golden-log diff
   only as an advisory/soft signal — golden-log-as-gate is too noisy since every
   intentional log tweak breaks it.
+- **Every item has an owner role** (roles in testing-strategy.md section 3a):
+  T0.1/T0.2 test-infra owner; T1.1 scheduler owner with test-infra owner;
+  T2.1 hardware-lane owner; T3.1 test-infra owner; T3.2 the owner of each
+  target crate. An item with no owner is not done.
+- **Vendor gates.** Intel and AMD paths are gated separately; a pass on one
+  vendor is no evidence for the other. QEMU/OVMF (incl. KVM and nested
+  virtualization) is not silicon.
 
 ---
 
@@ -64,8 +71,23 @@ Two structural gaps dominate; everything else is secondary.
 - **Assertions (hard-fail):** `[MEM] reclaimed pages=` present AND value > 0;
   zero occurrences of `[MEM] CORRUPT` / `[MEM] VALIDATE: corrupt` / `probable
   loop`; SMP line matches expected cpu count; zero `[ERR]` / `[PANIC]`;
-  `MORPHEUSX_BOOT_OK` still present; expected device rows (nic/storage/usb) for
+  `MORPHEUSX_BOOT_OK` present in a complete line; expected device rows for
   the given machine config.
+- **Contract of the shared lib (`scripts/qemu-assert.sh`, as built):**
+  - `MORPHEUSX_BOOT_OK` is core readiness only. It is printed at the keypress
+    gate, before `/bin/init` is loaded. It is never evidence that init or any
+    userspace ran.
+  - `--require TEXT` (repeatable, fixed string) is how a caller demands
+    evidence beyond core readiness, e.g. an init verdict. TEXT counts only in a
+    complete newline-terminated line; a truncated last line never counts.
+  - `--device NAME` is enforced against named evidence: `usb-kbd` needs the
+    phase 9 `usb input (keyboard` row; `e1000e` needs `[e1000e]` driver output,
+    which appears only after userspace network activation. Missing evidence is
+    a test failure (exit 1). An unknown device name or bad argument is a usage
+    error (exit 2).
+  - Callers must keep capturing until the line holding the last required
+    stage is complete. Killing QEMU on the first sighting of a token can cut
+    that line and turn a pass into a false fail (or hide later errors).
 - **Why:** would have auto-caught the BootServices-reclaim free-list corruption
   and any late panic. All markers are already emitted — this is plumbing.
 - **Effort:** ~half a day. **Payoff:** high, immediate regression net.
@@ -80,7 +102,20 @@ Two structural gaps dominate; everything else is secondary.
 - **Why:** the AP off-by-one was exactly this class — masked at `-smp 8`, fatal
   single-core. QEMU-cheap: same efi, different `-device`/`-smp` flags.
 - **Effort:** ~half a day (bash matrix around T0.1).
-- **Done when:** all cells green in CI; a forced single-core regression trips.
+- **As built:** `scripts/qemu-matrix.sh` runs 4 cells: `smp1`, `smp4`,
+  `smp4-usbkbd`, `smp4-e1000e`. All are core-smoke cells (capture stops at the
+  complete `MORPHEUSX_BOOT_OK` line). The `smp4-e1000e` cell checks boot
+  robustness with the NIC present; it cannot claim NIC evidence because NIC
+  bring-up is userspace-activated and the cell never reaches userspace. It does
+  not pass `--device e1000e`.
+- **Known gap closed (review 2026-12-18):** before `--device usb-kbd` was
+  enforced, the `smp4-usbkbd` cell passed without a working USB keyboard (also
+  on the baseline image). Enforcement exposed two defects: phase 9 read only
+  the low dword of the 64-bit xHCI BAR0 (OVMF placed it above 4 GiB), and the
+  storage USB-MSD probe re-initialized the xHCI owned by the input runtime.
+  Both are fixed; black-box check "13 serial evidence" passes.
+- **Done when:** all cells green in CI; a forced single-core regression trips;
+  a cell requesting a device whose evidence is absent fails (exit 1).
 
 ---
 
@@ -128,6 +163,9 @@ Two structural gaps dominate; everything else is secondary.
   bottleneck on every hardware-path change.
 - **Done when:** a Fujitsu boot produces a pass/fail verdict on the host without
   a photo.
+- **Vendor scope:** the Fujitsu is Intel. Its verdict covers Intel paths on
+  that board only; AMD-specific paths stay untested until an AMD board has its
+  own lane.
 
 ---
 

@@ -284,6 +284,9 @@ pub struct Process {
     pub ctid_ptr: u64,
     /// Thread auto-reaps on exit (no zombie); set via THREAD_DETACHED or SYS_THREAD_DETACH.
     pub detached: bool,
+    /// Zombie whose status was consumed exactly once; the slot (and PID) stays
+    /// occupied until the deferred reaper has released its resources.
+    pub reap_claimed: bool,
     /// Signal that terminated this task (0 = normal exit); drives WIFSIGNALED.
     pub term_signal: u8,
     /// Set by the tick when a `FUTEX_WAIT` deadline expires, so the resuming
@@ -354,6 +357,7 @@ impl Process {
             tls_base: 0,
             ctid_ptr: 0,
             detached: false,
+            reap_claimed: false,
             term_signal: 0,
             futex_timed_out: false,
             env_block: Vec::new(),

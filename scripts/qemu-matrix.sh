@@ -65,12 +65,23 @@ kvm_args() {
 }
 
 # name | smp | expect_reclaim(0/1) | net(e1000e|"") | usb(usb-kbd|"")
+# usb-kbd is asserted as a device (phase 9 prints its row before the core
+# token). e1000e is only brought up by userspace network activation, which
+# these core-smoke cells never reach, so its cell checks boot robustness with
+# the NIC present and does not claim NIC evidence.
 CELLS=(
   "smp1|1|1||"
   "smp4|4|1||"
   "smp4-usbkbd|4|1||usb-kbd"
   "smp4-e1000e|4|1|e1000e|"
 )
+
+# token seen in a newline-terminated line, i.e. not mid-write
+complete_line_has() {
+  local f="$2"
+  [[ -s "$f" ]] || return 1
+  if [[ -n "$(tail -c1 "$f")" ]]; then grep -qF -- "$1" < <(sed '$d' "$f"); else grep -qF -- "$1" "$f"; fi
+}
 
 run_cell() {
   local name="$1" smp="$2" reclaim="$3" net="$4" usb="$5"
@@ -92,7 +103,7 @@ run_cell() {
   local start; start=$(date +%s)
   while true; do
     local el=$(( $(date +%s) - start ))
-    grep -qF 'MORPHEUSX_BOOT_OK' "$serial_log" 2>/dev/null && break
+    complete_line_has 'MORPHEUSX_BOOT_OK' "$serial_log" && break
     kill -0 "$pid" 2>/dev/null || break
     [[ $el -ge $TIMEOUT ]] && { err "cell '$name': timeout ${TIMEOUT}s"; break; }
     sleep 2
@@ -100,7 +111,6 @@ run_cell() {
   kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
   local aargs=(--smp "$smp" --label "$name")
   [[ "$reclaim" == "1" ]] && aargs+=(--expect-reclaim)
-  [[ "$net" == "e1000e" ]] && aargs+=(--device e1000e)
   [[ "$usb" == "usb-kbd" ]] && aargs+=(--device usb-kbd)
   local rc=0; "$ASSERT" "$serial_log" "${aargs[@]}" || rc=$?
   rm -f "$vars_copy" "$serial_log"; return $rc

@@ -6,7 +6,7 @@ use crate::hal;
 use crate::process::{
     BlockReason, Process, ProcessState, MAX_PROCESSES, PROCESS_KERNEL_STACK_SIZE,
 };
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use morpheus_foundation::errno::{EAGAIN, ECHILD, ESRCH};
 use morpheus_foundation::flags::{P_ALL, P_PID, WNOHANG};
 use morpheus_foundation::types::WaitStatus;
@@ -87,27 +87,51 @@ pub unsafe fn block_sleep(deadline: u64) -> u64 {
     0
 }
 
-/// Reap a zombie slot. `None` if still executing on another core (caller retries).
-/// The Zombie→Terminated transition under the table lock makes double-reap
-/// (SYS_THREAD_JOIN racing SYS_WAIT on the same tid) impossible.
-unsafe fn reap_zombie(pid: u32) -> Option<(i32, i32)> {
-    let is_leader = !process_table().get(pid as usize)?.as_ref()?.is_thread();
-    // A leader's page tables are shared with its threads: reap the sibling
-    // zombies that are off-cpu now, and hold the leader back while any sibling
-    // slot survives (one still running gets its SIGKILL at its next tick).
-    if is_leader {
+/// Some slot may need reclaiming (a detached zombie or a claimed one).
+static REAP_PENDING: AtomicBool = AtomicBool::new(false);
+/// Single finalizer: each claimed slot is released by exactly one context.
+static REAPER_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Ask the deferred reaper to run. IRQ-safe (one atomic store).
+#[inline]
+pub(crate) fn request_reap() {
+    REAP_PENDING.store(true, Ordering::Release);
+}
+
+#[inline]
+fn unclaimed_zombie(p: &Process) -> bool {
+    p.state == ProcessState::Zombie && !p.reap_claimed
+}
+
+/// Consume a zombie's exit status exactly once (caller holds PROCESS_TABLE_LOCK).
+/// The slot keeps its PID, flagged `reap_claimed`, until `reap_deferred` has
+/// released its resources, so the PID cannot be reissued while storage or page
+/// tables still reference it. `None` if not yet reapable: still on a CPU (its
+/// kernel stack/CR3 may be live) or a leader whose threads are not all dead.
+unsafe fn claim_zombie(pid: u32) -> Option<(i32, i32)> {
+    let p = process_table().get(pid as usize)?.as_ref()?;
+    if !unclaimed_zombie(p) {
+        return None;
+    }
+    // A leader's page tables are shared with its threads: claim the off-cpu
+    // sibling zombies too and hold the leader back while any other sibling is
+    // alive (one still running gets its SIGKILL at its next tick). Finalization
+    // releases every thread slot before the leader (`next_finalizable`).
+    if !p.is_thread() {
         let mut siblings_left = false;
         for idx in 1..MAX_PROCESSES {
-            let (zombie_off_cpu, member) = match process_table().get(idx).and_then(|s| s.as_ref()) {
-                Some(p) if p.thread_group_leader == pid => (
-                    p.state == ProcessState::Zombie && p.running_on == u32::MAX,
-                    true,
+            let (zombie, claimed, off_cpu) = match process_table().get(idx).and_then(|s| s.as_ref())
+            {
+                Some(t) if t.thread_group_leader == pid => (
+                    t.state == ProcessState::Zombie,
+                    t.reap_claimed,
+                    t.running_on == u32::MAX,
                 ),
-                _ => (false, false),
+                _ => continue,
             };
-            if member && zombie_off_cpu {
-                let _ = reap_zombie(idx as u32);
-            } else if member {
+            if zombie && !claimed && off_cpu {
+                let _ = claim_zombie(idx as u32);
+            } else if !(zombie && claimed) {
                 siblings_left = true;
             }
         }
@@ -116,14 +140,46 @@ unsafe fn reap_zombie(pid: u32) -> Option<(i32, i32)> {
         }
     }
     let child = process_table().get_mut(pid as usize)?.as_mut()?;
-    // Don't free page tables while another core's CR3 still points at them.
     if child.running_on != u32::MAX {
         return None;
     }
-    let code = child.exit_code.unwrap_or(-1);
-    let wstatus = encode_wstatus(child);
+    child.reap_claimed = true;
+    super::state::REAPED.set(pid);
+    request_reap();
+    Some((child.exit_code.unwrap_or(-1), encode_wstatus(child)))
+}
+
+/// Next claimed slot that can be released; a leader only after every thread
+/// slot sharing its page tables is gone. Caller holds PROCESS_TABLE_LOCK.
+unsafe fn next_finalizable() -> Option<u32> {
+    let table = process_table();
+    let mut leader = None;
+    for idx in 1..MAX_PROCESSES {
+        let p = match table[idx].as_ref() {
+            Some(p) if p.state == ProcessState::Zombie && p.reap_claimed => p,
+            _ => continue,
+        };
+        if p.is_thread() {
+            return Some(idx as u32);
+        }
+        if leader.is_none()
+            && !table
+                .iter()
+                .flatten()
+                .any(|t| t.thread_group_leader == idx as u32)
+        {
+            leader = Some(idx as u32);
+        }
+    }
+    leader
+}
+
+/// Release a claimed slot's non-storage resources and take it out of the table.
+/// Caller holds PROCESS_TABLE_LOCK; the returned box is dropped after unlock.
+unsafe fn finalize_claimed(pid: u32) -> Option<alloc::boxed::Box<Process>> {
+    let child = process_table().get_mut(pid as usize)?.as_mut()?;
     // Nonzero ⇒ this is a thread; its private stack/TLS maps live in the leader's
-    // shared table, not `child.vma_table`. Captured before the borrow ends.
+    // shared table, not `child.vma_table`.
     let leader_pid = child.thread_group_leader;
 
     free_process_resources(child);
@@ -134,10 +190,7 @@ unsafe fn reap_zombie(pid: u32) -> Option<(i32, i32)> {
         reclaim_thread_vmas(leader_pid, pid);
     }
 
-    // drop the slot's box: reap runs in syscall context, so the heap mutex is
-    // safe to take here (never from tick/isr)
-    super::state::REAPED.set(pid);
-    process_table()[pid as usize] = None;
+    let slot = process_table()[pid as usize].take();
 
     // Last sibling gone: a parent parked on the zombie leader can reap it now.
     if leader_pid != 0 {
@@ -151,12 +204,66 @@ unsafe fn reap_zombie(pid: u32) -> Option<(i32, i32)> {
             }
         }
     }
+    slot
+}
 
-    crate::serial::puts("[SCHED] reaped PID ");
-    crate::serial::put_hex32(pid);
-    crate::serial::puts("\n");
+/// Deferred reaper. Claims detached zombies and releases claimed slots in
+/// process context — never from the tick, and never holding PROCESS_TABLE_LOCK
+/// across storage reclamation. Call with PROCESS_TABLE_LOCK *not* held. Work it
+/// cannot finish now (storage busy, zombie still on a CPU) stays pending for the
+/// next call; PID 0's idle loop calls this, so reclamation is eventual.
+pub unsafe fn reap_deferred() {
+    if !REAP_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    if REAPER_BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    REAP_PENDING.store(false, Ordering::Release);
+    if drain_reaps() {
+        request_reap();
+    }
+    REAPER_BUSY.store(false, Ordering::Release);
+}
 
-    Some((code, wstatus))
+/// Returns true if work remains that must be retried later.
+unsafe fn drain_reaps() -> bool {
+    loop {
+        PROCESS_TABLE_LOCK.lock();
+        let mut retry = false;
+        for idx in 1..MAX_PROCESSES {
+            let detached = matches!(
+                process_table()[idx].as_ref(),
+                Some(p) if p.detached && unclaimed_zombie(p)
+            );
+            if detached && claim_zombie(idx as u32).is_none() {
+                retry = true;
+            }
+        }
+        let next = next_finalizable();
+        let fds = next
+            .and_then(|pid| process_table()[pid as usize].as_ref())
+            .map(|p| &p.fd_table as *const crate::storage::fs_api::FdTable);
+        PROCESS_TABLE_LOCK.unlock();
+
+        let (Some(pid), Some(fds)) = (next, fds) else {
+            return retry;
+        };
+        // SAFETY: the slot is a claimed zombie: its owner is dead and off-cpu,
+        // and only this (sole, REAPER_BUSY) finalizer mutates or frees it.
+        if !crate::storage::try_reap_process(pid, &*fds) {
+            return true;
+        }
+
+        PROCESS_TABLE_LOCK.lock();
+        let slot = finalize_claimed(pid);
+        PROCESS_TABLE_LOCK.unlock();
+        drop(slot);
+
+        crate::serial::puts("[SCHED] reaped PID ");
+        crate::serial::put_hex32(pid);
+        crate::serial::puts("\n");
+    }
 }
 
 unsafe fn reclaim_thread_vmas(leader_pid: u32, tid: u32) {
@@ -199,18 +306,6 @@ unsafe fn reclaim_thread_vmas(leader_pid: u32, tid: u32) {
     lock.unlock();
 }
 
-/// Auto-reap detached zombie threads whose kernel stack is free, so a dropped
-/// JoinHandle doesn't leak a slot. Caller holds PROCESS_TABLE_LOCK.
-pub(crate) unsafe fn reap_detached_zombies() {
-    for idx in 1..MAX_PROCESSES {
-        if let Some(Some(p)) = process_table().get(idx) {
-            if p.detached && p.state == ProcessState::Zombie && p.running_on == u32::MAX {
-                let _ = reap_zombie(idx as u32);
-            }
-        }
-    }
-}
-
 /// SYS_THREAD_JOIN(tid): block until `target` (child or sibling thread) finishes;
 /// returns its exit code. Join-from-ANY-thread via the thread-group eligibility
 /// check + the broad terminate-time wake.
@@ -220,11 +315,11 @@ pub unsafe fn wait_for_child(target: u32) -> u64 {
     loop {
         PROCESS_TABLE_LOCK.lock();
 
-        let state = match process_table()
+        let (state, claimed) = match process_table()
             .get(target as usize)
             .and_then(|s| s.as_ref())
         {
-            Some(p) => p.state,
+            Some(p) => (p.state, p.reap_claimed),
             None => {
                 PROCESS_TABLE_LOCK.unlock();
                 return if super::state::REAPED.contains(target) {
@@ -235,15 +330,22 @@ pub unsafe fn wait_for_child(target: u32) -> u64 {
             },
         };
 
+        // Status already consumed; the slot only awaits resource release.
+        if claimed {
+            PROCESS_TABLE_LOCK.unlock();
+            return ECHILD;
+        }
+
         if !can_reap(current, target) {
             PROCESS_TABLE_LOCK.unlock();
             return ESRCH;
         }
 
         if state == ProcessState::Zombie {
-            match reap_zombie(target) {
+            match claim_zombie(target) {
                 Some((code, _)) => {
                     PROCESS_TABLE_LOCK.unlock();
+                    reap_deferred();
                     return code as u64;
                 },
                 None => {
@@ -268,11 +370,11 @@ pub unsafe fn try_wait_child(target: u32) -> u64 {
 
     PROCESS_TABLE_LOCK.lock();
 
-    let state = match process_table()
+    let (state, claimed) = match process_table()
         .get(target as usize)
         .and_then(|s| s.as_ref())
     {
-        Some(p) => p.state,
+        Some(p) => (p.state, p.reap_claimed),
         None => {
             PROCESS_TABLE_LOCK.unlock();
             return if super::state::REAPED.contains(target) {
@@ -283,18 +385,26 @@ pub unsafe fn try_wait_child(target: u32) -> u64 {
         },
     };
 
+    if claimed {
+        PROCESS_TABLE_LOCK.unlock();
+        return ECHILD;
+    }
+
     if !can_reap(current, target) {
         PROCESS_TABLE_LOCK.unlock();
         return ESRCH;
     }
 
     if state == ProcessState::Zombie {
-        let r = match reap_zombie(target) {
-            Some((code, _)) => code as u64,
+        let r = claim_zombie(target);
+        PROCESS_TABLE_LOCK.unlock();
+        return match r {
+            Some((code, _)) => {
+                reap_deferred();
+                code as u64
+            },
             None => EAGAIN,
         };
-        PROCESS_TABLE_LOCK.unlock();
-        return r;
     }
 
     PROCESS_TABLE_LOCK.unlock();
@@ -317,7 +427,9 @@ pub unsafe fn do_wait(idtype: u64, id: u32, options: u64) -> (u64, i32) {
         match idtype {
             P_PID => match process_table().get(id as usize).and_then(|s| s.as_ref()) {
                 Some(p)
-                    if can_reap(current, id) && !matches!(p.state, ProcessState::Terminated) =>
+                    if can_reap(current, id)
+                        && !p.reap_claimed
+                        && !matches!(p.state, ProcessState::Terminated) =>
                 {
                     found_any = true;
                     if p.state == ProcessState::Zombie {
@@ -329,7 +441,9 @@ pub unsafe fn do_wait(idtype: u64, id: u32, options: u64) -> (u64, i32) {
             P_ALL => {
                 for idx in 1..MAX_PROCESSES {
                     let elig = match process_table().get(idx).and_then(|s| s.as_ref()) {
-                        Some(p) if !matches!(p.state, ProcessState::Terminated) => {
+                        Some(p)
+                            if !p.reap_claimed && !matches!(p.state, ProcessState::Terminated) =>
+                        {
                             can_reap(current, idx as u32).then_some(p.state)
                         },
                         _ => None,
@@ -356,9 +470,10 @@ pub unsafe fn do_wait(idtype: u64, id: u32, options: u64) -> (u64, i32) {
         }
 
         if let Some(pid) = ready {
-            match reap_zombie(pid) {
+            match claim_zombie(pid) {
                 Some((_, wstatus)) => {
                     PROCESS_TABLE_LOCK.unlock();
+                    reap_deferred();
                     return (pid as u64, wstatus);
                 },
                 None => {
@@ -405,13 +520,9 @@ pub unsafe fn write_wait_status(ptr: u64, pid: u32, wstatus: i32) {
 }
 
 unsafe fn free_process_resources(proc: &mut Process) {
-    // Storage reap (spec §7): close this pid's fds (decrement per-mount open_fds)
-    // and auto-umount the ephemeral (staged) mounts it owns, freeing their RAM and
-    // restoring its staging budget. Direct/global mounts survive. Done first so a
-    // dying process can never leak staged RAM; takes STORAGE_LOCK internally, and
-    // we hold PROCESS_TABLE_LOCK here — ordering is PROCESS_TABLE_LOCK→STORAGE_LOCK
-    // (no storage path takes PROCESS_TABLE_LOCK under STORAGE_LOCK).
-    crate::storage::reap_process(proc.pid, &mut proc.fd_table);
+    // Storage (spec §7: fds' per-mount `open_fds`, the pid's ephemeral mounts)
+    // was already released by `try_reap_process` in `drain_reaps`, outside this
+    // lock. Dropping the table here only releases the OFD references.
     proc.fd_table = crate::storage::fs_api::FdTable::new();
 
     let phys = hal().phys();

@@ -41,6 +41,37 @@ Output: `testing/esp/EFI/BOOT/BOOTX64.EFI`
 
 ## Testing Scripts (`testing/`)
 
+### Black-box QEMU review checks
+
+From the repository root, build a separate **test-only** image:
+
+```bash
+cargo build --locked --release --target x86_64-unknown-uefi \
+  --target-dir target/review -p morpheus-bootloader \
+  --features qemu-reap-fixture,qemu-disk-fixture
+./testing/mx-review target/review/x86_64-unknown-uefi/release/morpheus-bootloader.efi live
+```
+
+`mx-review` is a frozen Linux x86-64 executable (glibc 2.39+) containing a
+stripped MorpheusX init ELF and a guest test ROM. It needs QEMU x86, `qemu-io`,
+split 4 MiB OVMF, `mkfs.vfat`, mtools, GDB and `timeout`. It builds disposable
+images, uses private Unix sockets and never needs a host disk or root privileges.
+Verify the runner against the owner's SHA-256 before use.
+
+The two features are off by default. On TCG, the test root can request a
+preemptible PID 0 storage window or attach a known VirtIO device using the HAL
+clock and the fixture's PCI layout. The latter isolates I/O from discovery;
+`probe` separately boots through normal discovery with neither hook active.
+Do not ship a fixture image.
+
+`live` combines `timer`, `irq`, `probe`, `disk` and `gate`. `all` additionally
+runs reference and prerequisite checks (`rom`, `suffix`, `graph`) and reports
+missing targets. `nested` separately requires nested KVM and a VM-enabled
+candidate. A `CONTROL` checks the experiment, not the candidate. Exit 1 means
+a failed check, 2 an execution error, 3 blocked checks without failures, and
+0 a completed selection with none of those conditions. A green `live` is
+not certification of the planned hypervisor or verified boot.
+
 **Distro installers**:
 - `install-arch.sh` - downloads Arch bootstrap (~500MB), creates 2GB rootfs
 - `install-tails.sh` - downloads Tails 7.2 ISO (1.3GB), extracts kernel/initrd/squashfs

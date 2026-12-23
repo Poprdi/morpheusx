@@ -75,6 +75,7 @@ extern "win64" {
         cmd_header_ptr: u64,
         cmd_table_ptr: u64,
         cmd_table_phys: u64,
+        sector_shift: u32,
     ) -> u32;
     fn asm_ahci_submit_write(
         abar: u64,
@@ -86,6 +87,7 @@ extern "win64" {
         cmd_header_ptr: u64,
         cmd_table_ptr: u64,
         cmd_table_phys: u64,
+        sector_shift: u32,
     ) -> u32;
     fn asm_ahci_flush_cache(
         abar: u64,
@@ -392,6 +394,12 @@ impl AhciDriver {
 
             let total_sectors = asm_ahci_get_identify_capacity(config.identify_cpu as u64);
             let sector_size = asm_ahci_get_identify_sector_size(config.identify_cpu as u64);
+            // LBA, count and capacity are in logical sectors; the PRDT byte
+            // count is derived from log2(sector_size), so it must be a power of two.
+            if !(512..=65536).contains(&sector_size) || !sector_size.is_power_of_two() {
+                last_err = AhciInitError::IdentifyFailed;
+                continue;
+            }
 
             let info = BlockDeviceInfo {
                 total_sectors,
@@ -506,6 +514,7 @@ impl BlockDriver for AhciDriver {
                 self.cmd_header_ptr(slot) as u64,
                 self.cmd_table_ptr(slot) as u64,
                 self.cmd_table_phys(slot),
+                self.info.sector_size.trailing_zeros(),
             )
         };
 
@@ -554,6 +563,7 @@ impl BlockDriver for AhciDriver {
                 self.cmd_header_ptr(slot) as u64,
                 self.cmd_table_ptr(slot) as u64,
                 self.cmd_table_phys(slot),
+                self.info.sector_size.trailing_zeros(),
             )
         };
 

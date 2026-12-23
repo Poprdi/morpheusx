@@ -16,12 +16,14 @@ use crate::process::{
 };
 use crate::sched_hooks;
 use crate::serial::{put_hex32, puts};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const STARVATION_FORCE_TICKS: u32 = 64;
 const STALE_WAITER_CLEANUP_INTERVAL: u32 = 1024;
 
 static mut AP_IDLE_CTX: [CpuContext; MAX_CPUS] = [const { CpuContext::zeroed() }; MAX_CPUS];
+/// Per core: zombie PID switched away from on the previous tick (`u32::MAX` = none).
+static RETIRING: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
 
 #[inline(never)]
 unsafe fn ap_idle_hlt_loop() -> ! {
@@ -73,9 +75,19 @@ pub unsafe extern "C" fn scheduler_tick(current_ctx: &CpuContext) -> &'static Cp
 
     PROCESS_TABLE_LOCK.lock();
 
+    // This core now runs on a different stack than the zombie it left last tick.
+    let retiring = RETIRING[core_idx as usize].swap(u32::MAX, Ordering::Relaxed);
+    if retiring != u32::MAX {
+        if let Some(Some(p)) = process_table().get_mut(retiring as usize) {
+            if p.running_on == core_idx {
+                p.running_on = u32::MAX;
+            }
+        }
+        super::wait::request_reap();
+    }
+
     if core_idx == 0 && tick % STALE_WAITER_CLEANUP_INTERVAL == 0 {
         cleanup_stale_waiters();
-        super::wait::reap_detached_zombies();
     }
 
     let cur_pid = this_core_pid() as usize;
@@ -193,6 +205,19 @@ pub unsafe extern "C" fn scheduler_tick(current_ctx: &CpuContext) -> &'static Cp
     }
 
     deliver_pending_signals(cur_pid as u32);
+
+    // A zombie leaving this core (its own exit or a kill just delivered) still
+    // hosts this interrupt's frame on its kernel stack until the iretq below.
+    // Keep it on-cpu, hence unreapable, until this core's next tick.
+    if cur_pid != 0 {
+        if let Some(Some(cur)) = process_table().get_mut(cur_pid) {
+            if cur.state == ProcessState::Zombie {
+                cur.running_on = core_idx;
+                RETIRING[core_idx as usize].store(cur_pid as u32, Ordering::Relaxed);
+            }
+        }
+    }
+
     wake_expired_sleepers();
 
     let compositor_active = sched_hooks::compositor_active();

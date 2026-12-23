@@ -20,10 +20,13 @@ machine memory layout and the guest-memory interface.
 Proof on the serial log:
 
 - a toy firmware starts at the reset vector in real mode, climbs to long
-  mode, writes an address-derived pattern over every byte of its RAM and
-  reads it back, including RAM above 4 GiB in one test configuration;
+  mode, writes an address-derived pattern over every byte of its RAM that it
+  is not itself using and reads it back, including RAM above 4 GiB in one
+  test configuration; across two runs with its own pages placed differently,
+  every RAM byte is tested once (section 3.6);
 - a deliberate read from a hole and a deliberate write to the read-only
   region each stop the guest with an exit naming the right guest address;
+  one of the holes read is the legacy range at 0xA_0000, below 2 MiB;
 - creating and destroying the VM many times leaves host free memory where it
   started;
 - the rung 1 proofs still pass.
@@ -190,16 +193,55 @@ In `morpheus-kernel/src/vm/`.
 - `Vm::new(ram_bytes, rom_image)`: asks the layout for regions; for each RAM
   region allocates host memory and maps it; maps the ROM image read and
   execute only; creates the address space and one vCPU.
-- Allocation: walk the region from its start, each time taking the largest
-  power-of-two block that fits the remaining length and the alignment of the
-  current guest address, capped at 1 GiB. If the buddy cannot supply it,
-  halve, down to 2 MiB. **(call)** Below 2 MiB creation fails: a guest is
-  not built from crumbs.
+- Allocation: the first 2 MiB of guest-physical space is handled on its own
+  (next item). From 2 MiB up, walk each RAM region from its start, each time
+  taking the largest power-of-two block that fits the remaining length and
+  the alignment of the current guest address, capped at 1 GiB. If the buddy
+  cannot supply it, halve, down to 2 MiB. **(call)** Host blocks below 2 MiB
+  are not used and creation fails instead: a guest is not built from crumbs.
+  This floor is about host allocation only, not about leaf size in the
+  second-stage tables.
+- **The first 2 MiB (correction, review 2026-12-18).** Below 2 MiB the layout
+  is not one RAM region: 0x0 to 0x9_FFFF is RAM, 0xA_0000 to 0xB_FFFF is the
+  legacy hole, 0xC_0000 to 0x1F_FFFF is RAM. One host 2 MiB block backs this
+  range, but it is mapped with 4 KiB leaves only: the 160 pages below
+  0xA_0000 and the 320 pages from 0xC_0000 are mapped, the 32 pages of the
+  hole are left not present, so any guest access there is a `MemFault` that
+  `classify` names as device space. The host pages behind the hole are zeroed
+  and never mapped. Mapping 0 to 2 MiB as one 2 MiB leaf is wrong: it turns
+  the hole into plain RAM, and VGA and legacy accesses would silently hit host
+  memory instead of exiting. The glue therefore maps the intersection of each
+  host block with the RAM regions, never a whole block; the stage-2 mapper
+  then picks 4 KiB leaves at the unaligned edges by itself. The same rule
+  covers any other region edge that is not 2 MiB aligned. `GuestMem` is
+  bounded by the RAM regions, not by the host blocks, so it refuses the hole
+  as well.
+  - Invariant: for every guest address below 2 MiB, the second-stage
+    translation is present exactly when the layout says RAM; no leaf larger
+    than 4 KiB covers any byte of 0xA_0000 to 0xB_FFFF; `GuestMem` refuses
+    that range.
+  - Real stimulus: the rung 2 boot cell on the target under QEMU with nested
+    SVM. The toy reads 0xA_0000 and 0xB_FFFF as its deliberate hole accesses
+    and pattern-tests the pages at 0x9_F000 and 0xC_0000. After `Vm::new`
+    the glue walks its own tables for 0 to 2 MiB.
+  - Observable outcome: a `MemFault` exit line naming gpa 0xa0000 as device;
+    pass lines for the two edge pages; one serial line from the walk with the
+    counts of mapped 4 KiB pages (480), hole pages not present (32) and large
+    leaves (0) in the first 2 MiB.
+  - Negative control: a debug switch that maps the first 2 MiB as one 2 MiB
+    leaf. The walk line must show a large leaf and the cell must fail; the
+    read at 0xA_0000 then returns data instead of exiting. A host test runs
+    the same check over an arena with the rounded mapping and must reject it.
+  - Remaining prerequisite: `morpheus-vmm` with the q35 layout, the stage-2
+    module, the VM glue and the toy firmware. None exists yet.
+  - Status: design only, not implemented, not tested.
 - A new memory tag `AllocatedGuest` in `MemoryType` (HAL API and buddy) so
   guest RAM is visible in the memory map and the footprint line.
 - Every block is zeroed before the guest can see it.
 - `Vm` records its blocks as `(gpa, hpa, len)` and implements `GuestMem` over
-  that list with bounds-checked copies through the identity map. All of it
+  that list with bounds-checked copies through the identity map, limited to
+  the layout's RAM regions: a block byte that lies in a hole is not guest
+  RAM. All of it
   runs on vCPU or worker threads, which are on the kernel CR3.
 - `Vm::destroy`: destroys vCPUs, then the address space, then returns every
   block to the buddy.
@@ -217,6 +259,30 @@ RAM, enters long mode, walks every RAM region writing and verifying a
 pattern derived from the address, reports each region on a port, performs
 the two deliberate bad accesses when asked to by a flag in the region page,
 and halts.
+
+**The tester must not overwrite itself (correction, review 2026-12-18).** The
+toy's code is in ROM, but its region page, its page tables, its stack and any
+result bookkeeping live in guest RAM. A walk over "every byte" would overwrite
+them while they are live. So the toy keeps all of these in one contiguous
+live range, named in the region page, and the pattern walk skips that range.
+It reports tested and skipped bytes per region. The cell runs the toy twice,
+with the live range once at the bottom and once at the top of RAM, so every
+RAM byte is pattern-tested in one of the two runs.
+
+- Invariant: the walk never writes a page of the live range while it is live;
+  tested plus skipped bytes equal the RAM size in each run; the skipped
+  ranges of the two runs do not overlap.
+- Real stimulus: the rung 2 boot cell, two runs with the two placements, one
+  configuration with RAM above 4 GiB.
+- Observable outcome: per-region port reports with tested and skipped
+  counts, and one final pass or fail line per run; the cell checks the sums
+  and the disjointness.
+- Negative control: a flag in the region page that disables the skip. That
+  run must not report pass: it either stops with `Shutdown` or a fault line
+  once its own tables or stack are overwritten, or reports a mismatch. A pair
+  of runs with the same placement must fail the disjointness check.
+- Remaining prerequisite: the toy firmware, the VM glue and the layout code.
+- Status: design only, not implemented, not tested.
 
 ## 4. Failure handling
 
@@ -240,8 +306,13 @@ and halts.
 - **Boot cells:** the rung 1 virtualization cell gains the memory selftest
   with a small guest. A second cell gives the host enough RAM for a guest
   above 4 GiB so the high region is exercised.
-- **Leak check:** the selftest creates and destroys the VM in a loop and
-  compares host free memory before and after.
+- **Host tests, sub-2 MiB:** the glue's mapping of the first 2 MiB over an
+  arena: 4 KiB leaves only, the hole not present, the rounded mapping
+  rejected.
+- **Leak check:** the selftest creates and destroys the VM once as a
+  warm-up, records host free pages by memory tag as the baseline, runs the
+  loop, and compares. Guest RAM and table pages must come back exactly;
+  any other tolerance is stated with the check, never assumed.
 
 ## 6. Risks and unknowns
 
@@ -270,6 +341,9 @@ using the same QEMU loop. It is a spike: minimal, not kept as is.
   the seam without asking how VT-x would provide it. **(call)** It must be
   done before rung 5 starts. By then the trait is complete in shape, and
   every later rung makes a seam mistake more expensive.
+- A spike pass under nested KVM on Intel shows the seam fits VT-x. It is not
+  evidence that VT-x works on Intel silicon, and the AMD passes are no
+  evidence for VT-x at all. Rung 9 holds those gates.
 
 ## 8. Left to the builder
 

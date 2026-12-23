@@ -169,14 +169,51 @@ fn vcpu_kick(&self, v: VcpuHandle);
 - The guest's CR8 and the virtual LAPIC's task priority are kept equal: the
   glue copies it into the vCPU before entry and back after exit.
 - `vcpu_kick` is the one call that does not have to come from the owning
-  thread; any thread or interrupt handler may make it. It sets a request flag
-  on the vCPU, then looks whether the vCPU is in guest mode on some core, and
-  if so sends that core the kick IPI. `vcpu_run`, with interrupts off, does
-  the mirror image: it publishes "in guest mode on this core" first, then a
-  full memory barrier, then takes the flag and returns `Interrupted` if it was
-  set. In any interleaving one side sees the other. An IPI that lands after
-  the check stays pending and ends the guest the moment it is entered. The
-  order matters: checking before publishing loses kicks.
+  thread; any thread or interrupt handler may make it. **Both sides fence
+  (correction, review 2026-12-18).** The requester sets the request flag with
+  a locked read-modify-write, which is a full fence on x86, and only then
+  reads the vCPU's published "in guest mode on core X". If it is set, it
+  sends the kick IPI to X. `vcpu_run`, with interrupts off, does the mirror
+  image: it publishes "in guest mode on this core", then a full fence, then
+  takes the flag with an atomic swap and returns `Interrupted` without
+  entering if it was set. x86 may let a load pass an earlier store to another
+  address, so a fence on one side only is not enough: the requester's flag
+  store can still sit in its store buffer when it reads "not in guest mode",
+  while the vCPU reads the flag as clear and enters, and the request then
+  waits for some unrelated exit. With both fences, in any interleaving at
+  least one side sees the other. An IPI that lands after the check stays
+  pending and ends the guest the moment it is entered. The order matters:
+  checking before publishing loses kicks.
+- **Core publication.** The published word holds the core id and an "in
+  guest" bit. Only the vCPU's own thread writes it, with interrupts off: set
+  as above, cleared right after the exit returns and before interrupts are
+  enabled, so before the thread can be switched out or migrate. A requester
+  reads it fresh for every request and never caches it. A requester that read
+  a core id which has just gone stale sends a spurious kick; the handler only
+  acknowledges, so the cost is one exit of whatever runs there. Only the
+  vCPU consumes the flag.
+  - Invariant: once a requester's flag store is done, the vCPU does not stay
+    in guest mode longer than one IPI delivery without returning
+    `Interrupted`, and never enters with the flag set.
+  - Real stimulus: on a host with at least two cores (QEMU `-smp 2` or more,
+    nested SVM), a host thread on another core posts requests in a loop to a
+    vCPU running a guest loop that makes no exits of its own; plus the test
+    ROM's IPI and timer cases.
+  - Observable outcome: per-vCPU counters for requests posted, requests seen,
+    kicks sent and `Interrupted` exits, printed as one line at the end;
+    posted equals seen, the worst request-to-exit delay is printed, and the
+    lost wake-up detector of section 4 logs nothing.
+  - Negative control: a debug build where the requester sets the flag with a
+    plain store and no fence, and one where `vcpu_run` checks before it
+    publishes. The second must show a lost request (the guest loop runs past
+    the cell's timeout). The first window is a few cycles wide and may not
+    reproduce in a cell; if it does not, that is recorded, and the cell is
+    not claimed to detect it. A host model-check of the two-sided protocol
+    covers that ordering for a model only, not the kernel's code or the HAL
+    assembly.
+  - Remaining prerequisite: the rung 1 SVM entry path, the kick vector and
+    the one-shot timer of this rung, the per-vCPU counters.
+  - Status: design only, not implemented, not tested.
 
 On SVM: injection uses the event-injection field; the interrupt window is a
 pending virtual interrupt with its intercept; NMI masking is tracked by
@@ -209,9 +246,12 @@ In the kernel glue, per iteration:
 
 **Raising an interrupt always does three things in this order:** record it in
 the model, set the target's wake flag, then wake or kick. The flag is set in
-every case. A timer that expires after the loop looked for work and before the
-thread blocks finds the vCPU neither blocked nor in guest mode, and only the
-flag tells the thread not to sleep.
+every case, with a locked read-modify-write, so the reads that follow cannot
+pass it. Then both states are checked, not one or the other: the blocked
+state under the process table lock (section 3.6), and the published guest
+mode (section 3.3). A timer that expires after the loop looked for work and
+before the thread blocks finds the vCPU neither blocked nor in guest mode,
+and only the flag tells the thread not to sleep.
 
 Device code runs with host interrupts off while it holds a lock, so a tick
 cannot preempt a lock holder and spin every other vCPU for a timeslice. No
@@ -274,8 +314,11 @@ problems are fixed alongside: the readiness wait counts itself again on every
 spurious wake, and the boot thread, which spins for a key after
 `MORPHEUSX_BOOT_OK`, halts between polls.
 
-**Waking.** `BlockReason::VcpuIdle` is new. Waking sets the flag, sets the
-thread ready if it was marked blocked, and sends a reschedule IPI:
+**Waking.** `BlockReason::VcpuIdle` is new. Waking sets the flag with a
+locked read-modify-write, then takes the process table lock, sets the thread
+ready if it was marked blocked, and sends a reschedule IPI. The blocker
+checks the flag and marks itself blocked under the same lock, so either it
+sees the flag or the waker sees it blocked:
 
 - If the thread has not left its core yet, that core gets it, since no other
   core may run it.

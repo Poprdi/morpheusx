@@ -145,6 +145,17 @@ create_esp_image() {
     log_ok "ESP image created: $esp_img"
 }
 
+# Token present in a newline-terminated line of FILE (fixed string)
+complete_line_has() {
+    local f="$2"
+    [[ -s "$f" ]] || return 1
+    if [[ -n "$(tail -c1 "$f")" ]]; then
+        grep -qF -- "$1" < <(sed '$d' "$f")
+    else
+        grep -qF -- "$1" "$f"
+    fi
+}
+
 # Run QEMU and capture serial output
 run_qemu() {
     local ovmf="$1"
@@ -216,8 +227,8 @@ run_qemu() {
             return 1
         fi
         
-        # Check for token in serial log
-        if [[ -f "$serial_log" ]] && grep -q "$token" "$serial_log" 2>/dev/null; then
+        # Check for token in a complete serial line (not one still being written)
+        if complete_line_has "$token" "$serial_log"; then
             log_ok "Boot token found after ${elapsed}s!"
             kill "$qemu_pid" 2>/dev/null || true
             return 0
@@ -228,7 +239,7 @@ run_qemu() {
             log_warn "QEMU exited"
             
             # Check if token was emitted before exit
-            if [[ -f "$serial_log" ]] && grep -q "$token" "$serial_log" 2>/dev/null; then
+            if complete_line_has "$token" "$serial_log"; then
                 log_ok "Boot token found (QEMU exited)"
                 return 0
             fi

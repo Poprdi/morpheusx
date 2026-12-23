@@ -687,9 +687,18 @@ pub fn mkdir_root(path: &str, ts: u64) -> Result<(), u64> {
 /// close all its fds (decrement per-mount `open_fds`), then auto-umount every
 /// ephemeral mount it owns (freeing RAM + restoring budget). Direct/global mounts
 /// survive. Takes the fd table so the caller drops it afterward.
-pub fn reap_process(pid: u32, fd_table: &mut fs_api::FdTable) {
-    // SAFETY: single critical section.
-    let guard = unsafe { lock() };
+///
+/// Never spins: returns `false` without side effects if `STORAGE_LOCK` is held.
+/// The holder may be a preemptible context interrupted on this very core, so
+/// the reaper (which runs with interrupts masked) must defer and retry instead.
+pub fn try_reap_process(pid: u32, fd_table: &fs_api::FdTable) -> bool {
+    if !STORAGE_LOCK.try_lock() {
+        return false;
+    }
+    // SAFETY: the lock was just acquired; the guard releases it on drop.
+    let guard = StorageGuard {
+        g: unsafe { &mut *core::ptr::addr_of_mut!(STORAGE) },
+    };
     let g = &mut *guard.g;
 
     // (1) close fds: decrement each referenced mount's refcount.
@@ -709,4 +718,5 @@ pub fn reap_process(pid: u32, fd_table: &mut fs_api::FdTable) {
     for id in victims {
         teardown_mount(g, id);
     }
+    true
 }

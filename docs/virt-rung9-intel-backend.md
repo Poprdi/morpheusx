@@ -24,6 +24,22 @@ Proof, in two steps:
    the SMP proof runs with as many vCPUs as the board has cores, and the AVX
    proof is skipped with a logged reason if the CPU has no AVX.
 
+**Vendor gates (correction, review 2026-12-18).** Every proof is gated per
+vendor and per platform kind, and a pass counts only for the gate it ran in:
+
+- An AMD SVM pass is no evidence for Intel VT-x. Rungs 1 to 8 passing on AMD
+  says nothing about this backend; each proof runs again here.
+- Nested QEMU/KVM is not silicon. Step 1 shows the backend against KVM's
+  emulation of VT-x, which accepts some states real hardware rejects, hides
+  missing invalidations and changes timing. Only step 2 is a VT-x result.
+- The same holds the other way: a bare-metal Intel pass does not upgrade the
+  AMD results from nested KVM to silicon.
+- Each result records vendor, family, model, stepping, microcode revision and
+  whether it ran nested or bare metal, read by the kernel from CPUID and
+  printed on serial. A result without that line counts as not run.
+- Skipped proofs (the AVX proof on a CPU without AVX, the SMP proof's vCPU
+  count) are listed as skipped, never as passed.
+
 Prerequisites: an Intel machine with Linux and nested KVM; serial capture
 from the Fujitsu board (the harness `docs/testing-infra-plan.md` lists as
 T2.1); and a disk for the guest that the host does not boot from, since a VM
@@ -126,6 +142,11 @@ kernel glue is aware of the vendor except the CPU policy tables in section
   loaded while the vCPU thread holds the core and the host's are put back by
   the switch-out hook. This mirrors what VMLOAD and VMSAVE give for free on
   AMD.
+- VT-x does not switch XCR0 either. The rung 8 rule applies unchanged: in
+  the interrupts-off window before every entry, not only after a core change
+  or a VMCS clear, the core's XCR0 is compared with the guest's and set if it
+  differs. The rung 8 XCR0 cell and its negative control run again here,
+  under nested KVM and on the board, as separate results.
 
 ### 3.4 Entry, exit and mapping to the shared exit record
 
@@ -219,12 +240,33 @@ Same rules as AMD. Two additions:
   `EptFormat`; segment normalisation.
 - **Boot cells:** the virtualization cells of `scripts/qemu-matrix.sh` run
   unchanged on the Intel Linux machine. A cell reports which vendor it ran
-  on so an AMD pass is never mistaken for an Intel pass.
+  on so an AMD pass is never mistaken for an Intel pass. The check fails
+  closed: a VT-x cell whose serial log lacks the vendor line, or names AMD,
+  fails.
+  - Invariant: no result is recorded for VT-x unless the log shows the VT-x
+    backend ran, and the platform kind (nested or bare metal) is part of the
+    result.
+  - Real stimulus: the virtualization cells on the Intel nested-KVM machine,
+    then on the Fujitsu board through the serial harness.
+  - Observable outcome: the vendor and platform line from the probe, then the
+    cell's own pass or fail.
+  - Negative control: the same VT-x cell started on the AMD workstation must
+    fail on the vendor line, not pass on SVM; a log with the vendor line
+    removed must fail.
+  - Remaining prerequisite: the VT-x backend, the vendor line in the probe
+    output, the vendor check in the cell, the Intel machine and the board
+    harness (T2.1).
+  - Status: design only, not implemented, not tested.
 - **Board:** the serial harness runs the rung 5 to 7 proofs against the
   Fujitsu board; the soak follows.
 - **Cross-vendor check:** the same guest image and the same syzkaller config
   are used on AMD, on Intel and on the QEMU control, so a crash signature
   can be placed as guest bug, device model bug or one backend's bug.
+- **Owners:** the VT-x backend gates (probe, entry checks, EPT and VPID
+  invalidation, the XCR0 and kick cells) belong to the HAL (VMX) maintainer
+  role; the board runs and their harness to the bare-metal test owner role;
+  the soak to the soak owner of rung 8. Baseline figures for any gate are
+  measured again at the start of the task, not copied from AMD runs.
 
 ## 6. Risks and unknowns
 

@@ -129,11 +129,16 @@ irq_timer_isr:
     mov     dword [r11 + LAPIC_EOI_OFF], 0  ; EOI
 
     ; ── Call scheduler_tick(current_ctx: *const CpuContext) ──────────────
-    ; MS x64 ABI: first arg in RCX.  Need 32-byte shadow space on stack.
+    ; MS x64 ABI: RCX = arg, 32-byte shadow space, RSP ≡ 0 (mod 16) at the
+    ; `call`. The CPU 16-aligns RSP before pushing the 40-byte frame, so here
+    ; RSP ≡ 8; align explicitly rather than rely on that. RBX is callee-saved
+    ; and holds the context pointer, which is also how RSP is restored.
+    mov     rbx, rsp                    ; &current_ctx (CpuContext frame)
+    and     rsp, -16                    ; padding
     sub     rsp, 32                     ; shadow space
-    lea     rcx, [rsp + 32]             ; &current_ctx
+    mov     rcx, rbx
     call    scheduler_tick              ; RAX = *const CpuContext (next proc)
-    add     rsp, 32                     ; remove shadow space
+    mov     rsp, rbx                    ; drop shadow space + padding
 
     ; RAX = *const CpuContext of next process.
     ; scheduler_tick has updated gs:[0x18] (current_fpu_ptr) and

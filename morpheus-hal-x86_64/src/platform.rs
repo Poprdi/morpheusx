@@ -27,7 +27,7 @@ use crate::memory::{
     PhysicalAllocator,
 };
 use crate::paging::{collect_page_table_pages, init_kernel_page_table};
-use crate::pci::{offset, pci_cfg_read16, pci_cfg_read32, pci_cfg_read8, pci_cfg_write16, PciAddr};
+use crate::pci::{offset, pci_cfg_read16, pci_cfg_read8, pci_cfg_write16, PciAddr};
 use crate::serial::{boot_step_ok, checkpoint, log_error, log_warn};
 use crate::HalImpl;
 
@@ -528,8 +528,16 @@ pub unsafe fn platform_init_selfcontained(
                 let prog_if = pci_cfg_read8(addr, 0x09);
 
                 if class == 0x0C && subclass == 0x03 {
-                    let base_addr = pci_cfg_read32(addr, offset::BAR0) & !0x0F;
-                    if base_addr != 0 && base_addr != 0xFFFFFFFF {
+                    // xHCI BAR0 is 64-bit; firmware may place it above 4 GiB,
+                    // where the low dword alone reads as 0.
+                    let base_addr = crate::pci::capability::read_bar(addr, 0);
+                    if base_addr != 0 && base_addr != 0xFFFF_FFF0 {
+                        // SAFETY: phase 8 built the kernel page table; BAR0 is
+                        // this controller's MMIO (xHCI register space <= 64 KiB).
+                        if unsafe { crate::paging::kmap_mmio(base_addr, 0x1_0000) }.is_err() {
+                            log_warn("USB", 922, "xHCI BAR mapping failed");
+                            continue;
+                        }
                         let tsc_freq = calibrate_tsc_pit();
                         if tsc_freq == 0 {
                             log_warn("USB", 901, "TSC calibration failed for USB");
@@ -540,7 +548,7 @@ pub unsafe fn platform_init_selfcontained(
                         enable_bus_mastering(addr);
 
                         // SAFETY: BAR0 masked to MMIO base; tsc_freq != 0 by check above.
-                        match unsafe { XhciController::new(base_addr as u64, tsc_freq) } {
+                        match unsafe { XhciController::new(base_addr, tsc_freq) } {
                             Ok(mut controller) => {
                                 // MSI-X wired to a stub ISR; polling remains
                                 // the authoritative event path.

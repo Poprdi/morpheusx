@@ -340,12 +340,16 @@ pub extern "efiapi" fn efi_main(image_handle: *mut (), system_table: *const ()) 
     unsafe { run(image_handle, system_table) }
 }
 
+/// Boot state. Static, not a `run` local: `run` executes on the firmware stack,
+/// which is BootServices memory abandoned at B4 and reclaimed in phase 10.5.
+static mut BOOT_CTX: BootContext = BootContext::new();
+
 /// Canonical boot sequence — every stage in order.
 ///
 /// # Safety
 /// Called once by UEFI with valid handle/table pointers.
 unsafe fn run(image_handle: *mut (), system_table: *const ()) -> ! {
-    let mut ctx = BootContext::new();
+    let ctx = &mut *core::ptr::addr_of_mut!(BOOT_CTX);
     ctx.image_handle = image_handle;
     ctx.system_table = system_table;
 
@@ -358,21 +362,26 @@ unsafe fn run(image_handle: *mut (), system_table: *const ()) -> ! {
     set_log_style(true, false);
 
     // Phase A — pre-EBS: UEFI still alive, allocator points at UEFI pool.
-    stage_a1_arm_uefi_allocator(&ctx);
-    stage_a2_query_gop(&mut ctx);
-    stage_a3_collect_acpi_rsdp(&mut ctx);
-    stage_a4_record_pe_image_bounds(&mut ctx);
-    stage_a5_allocate_kernel_stack(&mut ctx);
-    stage_a6_stage_helix_image(&mut ctx);
-    stage_a7_fetch_memory_map(&mut ctx);
+    stage_a1_arm_uefi_allocator(ctx);
+    stage_a2_query_gop(ctx);
+    stage_a3_collect_acpi_rsdp(ctx);
+    stage_a4_record_pe_image_bounds(ctx);
+    stage_a5_allocate_kernel_stack(ctx);
+    stage_a6_stage_helix_image(ctx);
+    stage_a7_fetch_memory_map(ctx);
 
     // Phase B — the border: ExitBootServices and machine takeover.
-    stage_b1_exit_boot_services(&ctx);
+    stage_b1_exit_boot_services(ctx);
     stage_b2_disable_interrupts();
     stage_b3_switch_allocator();
-    stage_b4_switch_stack(&ctx);
-    stage_b5_start_live_console(&ctx);
-    stage_b6_publish_framebuffer(&ctx);
+    stage_b4_switch_stack(ctx);
+}
+
+/// Boot continuation on the kernel stack (entered from B4, never returns).
+unsafe extern "C" fn run_on_kernel_stack() -> ! {
+    let ctx = &mut *core::ptr::addr_of_mut!(BOOT_CTX);
+    stage_b5_start_live_console(ctx);
+    stage_b6_publish_framebuffer(ctx);
 
     // Console (if any) is live and cleared — paint the banner and the first
     // checklist row summarizing all the pre-EBS firmware work.
@@ -380,20 +389,20 @@ unsafe fn run(image_handle: *mut (), system_table: *const ()) -> ! {
     boot_step_ok("firmware handoff (UEFI/GOP)");
 
     // Phase C — hardware: hwinit takes ownership of the machine.
-    let platform = stage_c1_platform_init(&ctx);
+    let platform = stage_c1_platform_init(ctx);
     stage_c1b_kernel_late_init(&platform);
     stage_c2_register_crash_hook();
-    stage_c3_record_platform_outputs(&mut ctx, &platform);
+    stage_c3_record_platform_outputs(ctx, &platform);
 
     // Phase D — runtime services on top of hwinit.
-    stage_d1_register_network_activation(&ctx, &platform);
-    stage_d2_storage_init(&ctx, &platform);
+    stage_d1_register_network_activation(ctx, &platform);
+    stage_d2_storage_init(ctx, &platform);
     stage_d3_initfs_bootstrap();
-    stage_d4_register_framebuffer(&ctx);
+    stage_d4_register_framebuffer(ctx);
 
     // Phase E — release concurrency and enter userspace.
     stage_e1_release_aps();
-    stage_e2_enter_userspace(&ctx);
+    stage_e2_enter_userspace(ctx);
 }
 
 /// A1. Arm UEFI allocator; pre-EBS allocs route through `allocate_pool`.
@@ -680,9 +689,20 @@ unsafe fn stage_b3_switch_allocator() {
 }
 
 /// B4. Pivot RSP to the kernel stack (A5). Old UEFI stack is gone after this.
-unsafe fn stage_b4_switch_stack(ctx: &BootContext) {
-    let stack_top = ctx.stack_top;
-    core::arch::asm!("mov rsp, {0}", in(reg) stack_top, options(nostack));
+unsafe fn stage_b4_switch_stack(ctx: &BootContext) -> ! {
+    // Nothing on the firmware stack may be used past this point, so switch and
+    // call the continuation (Win64: 16-aligned at the call, 32-byte shadow).
+    core::arch::asm!(
+        "mov rsp, {top}",
+        "and rsp, -16",
+        "xor ebp, ebp",
+        "sub rsp, 32",
+        "call {cont}",
+        "ud2",
+        top = in(reg) ctx.stack_top,
+        cont = sym run_on_kernel_stack,
+        options(noreturn),
+    );
 }
 
 /// B5. Mirror serial puts() to the framebuffer console until E2 clears the hook.
@@ -1033,7 +1053,46 @@ unsafe fn stage_e2_enter_userspace(_ctx: &BootContext) -> ! {
     // The ELF buffer can drop now; init has its own address space.
     drop(elf_data);
 
+    #[cfg(feature = "qemu-reap-fixture")]
+    qemu_storage_window();
+
     input_forwarding_loop(&mut keyboard, &mut mouse);
+}
+
+#[cfg(any(feature = "qemu-disk-fixture", feature = "qemu-reap-fixture"))]
+pub(crate) fn is_qemu_tcg() -> bool {
+    let [_, b, c, d] = morpheus_kernel::hal().cpu().cpuid(0x4000_0000, 0);
+    [b, c, d].map(u32::to_le_bytes) == [*b"TCGT", *b"CGTC", *b"GTCG"]
+}
+
+#[cfg(feature = "qemu-reap-fixture")]
+fn qemu_storage_window() {
+    use morpheus_kernel::storage;
+
+    if !storage::path_exists("/.reap-window") {
+        return;
+    }
+    let hal = morpheus_kernel::hal();
+    if !is_qemu_tcg() || hal.smp().cpu_count() != 1 || !hal.cpu().interrupts_enabled() {
+        puts("[fixture] need single-core QEMU TCG with interrupts enabled\n");
+        return;
+    }
+    let start = hal.timer().now_ns();
+    while !storage::path_exists("/.storage-request") {
+        if hal.timer().now_ns().wrapping_sub(start) > 20_000_000_000 {
+            puts("[fixture] storage request timeout\n");
+            return;
+        }
+        hal.cpu().halt();
+    }
+
+    // Widen a preemptible PID 0 storage critical section. Use the TSC, not
+    // scheduler ticks, so masking interrupts in the lock remains a valid fix.
+    let guard = unsafe { storage::lock() };
+    puts("[fixture] storage acquired\n");
+    hal.timer().delay_us(700_000);
+    drop(guard);
+    puts("[fixture] storage released\n");
 }
 
 /// Spin until keypress. USB HID primary; PS/2 fallback when no USB keyboard detected.
@@ -1180,6 +1239,10 @@ fn input_forwarding_loop(_keyboard: &mut Keyboard, mouse: &mut Mouse) -> ! {
 
     loop {
         let mut had_work = false;
+
+        // Release reaped tasks here, in PID 0's process context: the tick must
+        // not take storage/heap locks a preempted holder may own.
+        unsafe { morpheus_kernel::schedular::reap_deferred() };
 
         // Serial console RX → stdin byte ring. A host terminal on COM1 is already a
         // decoded byte stream (ANSI/UTF-8 — arrows are `ESC [ A`, etc.), so we feed it

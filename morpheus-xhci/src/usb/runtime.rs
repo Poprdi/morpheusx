@@ -204,3 +204,12 @@ pub fn keyboard_present() -> bool {
 pub fn mouse_present() -> bool {
     USB_MOUSE.lock().is_some()
 }
+
+/// True if the input runtime drives the xHC at `mmio_base`; nobody else may
+/// reset or re-initialize it.
+pub fn owns_controller(mmio_base: u64) -> bool {
+    USB_CONTROLLER
+        .lock()
+        .as_ref()
+        .is_some_and(|c| c.mmio_base == mmio_base)
+}

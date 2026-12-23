@@ -16,7 +16,9 @@ pub use state::{
     SchedulerCoreState, SchedulerDebugInfo, SchedulerSystemState, SCHEDULER,
 };
 pub use tick::scheduler_tick;
-pub use wait::{block_sleep, do_wait, try_wait_child, wait_for_child, write_wait_status};
+pub use wait::{
+    block_sleep, do_wait, reap_deferred, try_wait_child, wait_for_child, write_wait_status,
+};
 pub use wake::{wake_futex_waiters, wake_input_reader, wake_pipe_readers, wake_stdin_waiters};
 
 pub use state::{

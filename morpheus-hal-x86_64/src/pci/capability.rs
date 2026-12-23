@@ -1,14 +1,11 @@
 //! PCI capability chain walking and VirtIO modern capability parsing.
 
-use super::config::{pci_cfg_read16, pci_cfg_read8, PciAddr};
+use super::config::{pci_cfg_read16, pci_cfg_read32, pci_cfg_read8, PciAddr};
 
 #[cfg(target_arch = "x86_64")]
 extern "win64" {
     /// Returns RAX = address, RDX = 1 if memory / 0 if IO.
     fn asm_virtio_pci_read_bar(bus: u8, device: u8, function: u8, bar_idx: u8) -> u64;
-
-    fn asm_virtio_pci_probe_caps(bus: u8, device: u8, function: u8, out: *mut VirtioCapInfo)
-        -> u32;
 }
 
 /// Vendor-specific cap ID, used by VirtIO.
@@ -84,31 +81,47 @@ pub fn read_bar(addr: PciAddr, bar_idx: u8) -> u64 {
     unsafe { asm_virtio_pci_read_bar(addr.bus, addr.device, addr.function, bar_idx) }
 }
 
-/// Entry point for VirtIO PCI device discovery.
+/// Entry point for VirtIO PCI device discovery. Walks the standard capability
+/// list in Rust: the asm walker (`asm_pci_find_cap`) keeps its target ID in R10,
+/// which the nested config-space reads clobber, so it never matched a cap.
 pub fn probe_virtio_caps(addr: PciAddr) -> VirtioPciCaps {
     let mut caps = VirtioPciCaps::default();
-    let mut cap_array = [VirtioCapInfo::default(); 5];
 
-    let found = unsafe {
-        asm_virtio_pci_probe_caps(addr.bus, addr.device, addr.function, cap_array.as_mut_ptr())
-    };
-
-    caps.found_mask = found as u8;
-
-    if found & (1 << 0) != 0 {
-        caps.common = Some(cap_array[0]);
-    }
-    if found & (1 << 1) != 0 {
-        caps.notify = Some(cap_array[1]);
-    }
-    if found & (1 << 2) != 0 {
-        caps.isr = Some(cap_array[2]);
-    }
-    if found & (1 << 3) != 0 {
-        caps.device = Some(cap_array[3]);
-    }
-    if found & (1 << 4) != 0 {
-        caps.pci_cfg = Some(cap_array[4]);
+    for (off, id) in walk_capabilities_rust(addr) {
+        if id != PCI_CAP_ID_VNDR || off > 0xFF - 0x14 {
+            continue;
+        }
+        let cfg_type = pci_cfg_read8(addr, off + 3);
+        let bar = pci_cfg_read8(addr, off + 4);
+        if !(VIRTIO_PCI_CAP_COMMON..=VIRTIO_PCI_CAP_PCI_CFG).contains(&cfg_type) || bar > 5 {
+            continue;
+        }
+        let bit = 1u8 << (cfg_type - 1);
+        // First cap of each type wins (VirtIO 1.2 §4.1.4: preferred order).
+        if caps.found_mask & bit != 0 {
+            continue;
+        }
+        let info = VirtioCapInfo {
+            cfg_type,
+            bar,
+            offset: pci_cfg_read32(addr, off + 8),
+            length: pci_cfg_read32(addr, off + 12),
+            notify_off_multiplier: if cfg_type == VIRTIO_PCI_CAP_NOTIFY {
+                pci_cfg_read32(addr, off + 16)
+            } else {
+                0
+            },
+            cap_offset: off,
+            ..VirtioCapInfo::default()
+        };
+        caps.found_mask |= bit;
+        match cfg_type {
+            VIRTIO_PCI_CAP_COMMON => caps.common = Some(info),
+            VIRTIO_PCI_CAP_NOTIFY => caps.notify = Some(info),
+            VIRTIO_PCI_CAP_ISR => caps.isr = Some(info),
+            VIRTIO_PCI_CAP_DEVICE => caps.device = Some(info),
+            _ => caps.pci_cfg = Some(info),
+        }
     }
 
     for i in 0..6 {

@@ -400,6 +400,88 @@ asm_virtio_blk_submit_write:
     ret
 
 ; ═══════════════════════════════════════════════════════════════════════════
+; asm_virtio_blk_submit_flush
+; ═══════════════════════════════════════════════════════════════════════════
+; Submit a VIRTIO_BLK_T_FLUSH request (2-descriptor chain, no data buffer).
+;
+; Parameters:
+;   RCX = *VirtqueueState
+;   RDX = header_buf_phys
+;   R8  = status_buf_phys
+;   R9  = desc_idx (first of the slot's descriptors; uses two)
+;
+; Returns:
+;   EAX = 0 if success, 1 if queue full
+; ═══════════════════════════════════════════════════════════════════════════
+global asm_virtio_blk_submit_flush
+asm_virtio_blk_submit_flush:
+    push rsi
+    push rdi
+
+    mov r10, rcx                      ; VirtqueueState*
+    movzx esi, r9w                    ; desc_idx
+
+    movzx ecx, word [r10 + 0x18]      ; queue_size
+    movzx eax, word [r10 + 0x2A]      ; next_avail_idx
+    movzx edi, word [r10 + 0x28]      ; last_used_idx
+    sub eax, edi
+    cmp eax, ecx
+    jge .queue_full_f
+
+    ; Header: type = FLUSH, reserved = 0, sector = 0 (VirtIO 1.2 §5.2.6)
+    mov dword [rdx], VIRTIO_BLK_T_FLUSH
+    mov dword [rdx + 4], 0
+    mov qword [rdx + 8], 0
+
+    mov rdi, [r10]                    ; desc_base
+    movzx ecx, si
+    shl ecx, 4
+    add rdi, rcx
+
+    ; Desc 0: Header (device-readable)
+    mov [rdi], rdx
+    mov dword [rdi + 8], 16
+    lea eax, [esi + 1]
+    mov word [rdi + 0x0C], VIRTQ_DESC_F_NEXT
+    mov word [rdi + 0x0E], ax
+
+    ; Desc 1: Status (device-writable)
+    add rdi, 16
+    mov [rdi], r8
+    mov dword [rdi + 8], 1
+    mov word [rdi + 0x0C], VIRTQ_DESC_F_WRITE
+    mov word [rdi + 0x0E], 0
+
+    sfence
+
+    mov rdi, [r10 + 0x08]             ; avail_base
+    movzx ecx, word [r10 + 0x2A]
+    movzx eax, word [r10 + 0x18]
+    dec eax
+    and ecx, eax
+    mov word [rdi + 4 + rcx*2], si    ; avail->ring[idx] = head
+
+    sfence
+
+    movzx eax, word [r10 + 0x2A]
+    inc ax
+    mov [r10 + 0x2A], ax
+    mov [rdi + 2], ax                 ; avail->idx
+
+    mfence
+
+    xor eax, eax
+    jmp .done_f
+
+.queue_full_f:
+    mov eax, 1
+
+.done_f:
+    pop rdi
+    pop rsi
+    ret
+
+; ═══════════════════════════════════════════════════════════════════════════
 ; asm_virtio_blk_poll_complete
 ; ═══════════════════════════════════════════════════════════════════════════
 ; Poll for completed block I/O requests.

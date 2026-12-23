@@ -106,8 +106,12 @@ Each vCPU is in one of: running, halted, waiting for SIPI, stopped.
 - Lowest-priority delivery goes to the matching vCPU with the lowest
   processor priority, lowest id on a tie. IOAPIC pins and MSI messages use
   the same resolver.
-- After the lock is released, each affected vCPU is woken if blocked and
-  kicked otherwise, using the rung 4 primitives.
+- After the lock is released, each affected vCPU gets the full rung 4
+  sequence: its request flag set with a locked read-modify-write, then both
+  the blocked test and the guest-mode test, waking and kicking as each says.
+  "Woken if blocked and kicked otherwise", decided once on a single read, is
+  wrong: a vCPU between exit and block is neither, and only the flag reaches
+  it; a stale read of one state must not skip the other test.
 - NMI injection follows the rung 4 design: inject when the vCPU can take
   one, otherwise ask for an NMI window.
 
@@ -119,6 +123,37 @@ matters here is the target that has marked itself blocked while its core has
 not switched away yet. No other core may run it, so the wake-up must go to
 that core. Sent anywhere else it waits for the next tick, and the guest crawls
 without anything being visibly wrong.
+
+**Kicks across cores and migration (correction, review 2026-12-18).** The
+kick and entry ordering of rung 4 section 3.3 is two-sided: the requester's
+flag store and the vCPU's "in guest mode on core X" store are each followed
+by a full fence before the other side's state is read. With one vCPU most of
+this was hidden; here many requesters on many cores hit vCPUs that migrate.
+The published core id is cleared before the vCPU thread can leave its core,
+so a requester sees either the current core, a stale core (a spurious kick,
+harmless), or "not in guest mode" (the vCPU will see the flag before its next
+entry). Several requesters may set flags at once; each does the whole
+sequence, and the flag is a set of bits, never a counter a requester clears.
+
+- Invariant: no posted request (interrupt, NMI, INIT, SIPI, stop) waits
+  longer than one IPI delivery in guest mode, or one wake-up in a blocked
+  state, before the target's loop sees it, across any number of requesters
+  and any migration of the target.
+- Real stimulus: Debian with four vCPUs on four host cores, and with more
+  vCPUs than host cores, under an IPI-heavy load (a parallel kernel build,
+  and `perf bench sched` or a similar IPI ping-pong in the guest), with the
+  host scheduler free to migrate the vCPU threads.
+- Observable outcome: per-vCPU counters of requests posted and seen, kicks
+  sent, spurious kicks and migrations; posted equals seen at the end; the
+  lost wake-up detector logs nothing; no guest RCU stall or soft lockup line.
+- Negative control: the two rung 4 debug builds (requester fence removed;
+  vCPU checking before publishing). The second must produce a detector line
+  or a guest stall within the run; if the first does not reproduce, that is
+  recorded and not claimed. The host stress test of section 5 runs against
+  the model crate and does not cover this kernel path.
+- Remaining prerequisite: the rung 4 kick protocol and counters, vCPU
+  threads that can migrate, and an SMP guest.
+- Status: design only, not implemented, not tested.
 
 ### 3.5 What the guest is told
 
@@ -167,7 +202,10 @@ vCPU 0.
 - **Host stress:** a multi-threaded test that hammers one machine model
   from several threads with APIC writes, interrupt raises and timer
   expiries, checking invariants (no vector both lost and unserviced, in
-  service bits balanced by EOIs).
+  service bits balanced by EOIs). It tests the model crate on the host's
+  memory model and scheduler. It says nothing about the kernel's scheduler,
+  the HAL's entry path or the kick IPIs; those are covered only by the boot
+  cells.
 - **Boot cells:** firmware alone with four vCPUs reaching its final line;
   Debian with four vCPUs and the `nproc` and `dmesg` checks; one cell with
   more vCPUs than host cores.

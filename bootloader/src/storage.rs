@@ -374,6 +374,12 @@ pub unsafe fn init_persistent_storage(
     // re-copy). Only commit it as root if it actually carries /bin/init.
     if let Some(img) = pre_ebs_helix {
         if try_mount_pre_ebs_root(img) {
+            #[cfg(feature = "qemu-disk-fixture")]
+            if morpheus_kernel::storage::path_exists("/.disk-window") {
+                if let Err(reason) = register_qemu_disk(dma, tsc_freq) {
+                    log_error("STORAGE", 853, reason);
+                }
+            }
             PERSISTENT_READY = true;
             return;
         }
@@ -401,6 +407,69 @@ pub unsafe fn init_persistent_storage(
     } else {
         log_error("STORAGE", 835, "failed to mount any root filesystem");
     }
+}
+
+// The QEMU fixture fixes the PCI slot and modern BAR layout, not the
+// negotiated features, queue, driver, block I/O or filesystem.
+#[cfg(feature = "qemu-disk-fixture")]
+unsafe fn register_qemu_disk(dma: &DmaRegion, tsc_freq: u64) -> Result<(), &'static str> {
+    use morpheus_block::virtio_blk::{VirtioBlkConfig, VirtioBlkDriver};
+    use morpheus_hal_x86_64::pci::{capability::read_bar, offset, pci_cfg_write16};
+    use morpheus_virtio::transport::{PciModernConfig, VirtioTransport};
+
+    let addr = PciAddr::new(0, 4, 0);
+    if !crate::boot::is_qemu_tcg() || pci_cfg_read32(addr, offset::VENDOR_ID) != 0x1042_1af4 {
+        return Err("fixture needs QEMU TCG and modern virtio-blk at 00:04.0");
+    }
+    // Expose the boot handoff separately. A zero timeout would prevent even
+    // the initial sector read, before the test can reach the real driver.
+    let clock = morpheus_kernel::hal().timer().tsc_frequency();
+    puts("[fixture] storage clock=");
+    morpheus_hal_x86_64::serial::put_hex64(tsc_freq);
+    puts(" HAL=");
+    morpheus_hal_x86_64::serial::put_hex64(clock);
+    puts("\n");
+    if clock == 0 {
+        return Err("fixture needs a calibrated I/O timeout");
+    }
+    STORAGE_TSC_FREQ = clock;
+    let base = read_bar(addr, 4);
+    if !(0x8000_0000..0xe000_0000).contains(&base) || base & 0x3fff != 0 {
+        return Err("fixture needs a 16 KiB aligned BAR4 in the low PCI window");
+    }
+    kmap_mmio(base, 0x4000).map_err(|_| "fixture BAR4 mapping failed")?;
+    let cmd = pci_cfg_read16(addr, offset::COMMAND);
+    pci_cfg_write16(addr, offset::COMMAND, cmd | 0x06);
+    let transport = VirtioTransport::pci_modern(PciModernConfig {
+        common_cfg: base,
+        isr_cfg: base + 0x1000,
+        device_cfg: base + 0x2000,
+        notify_cfg: base + 0x3000,
+        notify_off_multiplier: 4,
+        pci_cfg: 0,
+    });
+    let config = VirtioBlkConfig {
+        queue_size: VIRTIO_QUEUE_SIZE,
+        desc_phys: dma.bus_at(OFF_VIRTIO_DESC),
+        avail_phys: dma.bus_at(OFF_VIRTIO_AVAIL),
+        used_phys: dma.bus_at(OFF_VIRTIO_USED),
+        headers_phys: dma.bus_at(OFF_VIRTIO_HEADERS),
+        status_phys: dma.bus_at(OFF_VIRTIO_STATUS),
+        headers_cpu: dma.cpu_base().add(OFF_VIRTIO_HEADERS) as u64,
+        status_cpu: dma.cpu_base().add(OFF_VIRTIO_STATUS) as u64,
+        notify_addr: 0,
+        transport_type: 0,
+    };
+    // The staged root is RAM-backed; this is the only user of the block DMA area.
+    let disk = VirtioBlkDriver::new_with_transport(transport, config, clock)
+        .map_err(|_| "fixture virtio-blk init failed")?;
+    let slot = park_live_device(UnifiedBlockDevice::VirtIO(disk))
+        .ok_or("fixture live device table full")?;
+    if !register_device_and_volumes(slot, DeviceKind::Virtio) {
+        return Err("fixture device registration failed");
+    }
+    puts("[fixture] virtio-blk registered\n");
+    Ok(())
 }
 
 /// Register pre-EBS RAM image and Direct-mount at `/`. Returns true iff `/bin/init` present.
@@ -528,6 +597,19 @@ unsafe fn probe_and_register_devices(dma: &DmaRegion, tsc_freq: u64) -> bool {
                     let _ = kmap_mmio(info.mmio_base, 0x4000);
                 }
             },
+        }
+
+        // The input runtime owns this xHC (phase 9); re-initializing it here
+        // would reset the controller under the live USB keyboard/mouse.
+        if let DetectedBlockDevice::UsbMsd(info) = detected {
+            if morpheus_xhci::usb::runtime::owns_controller(info.mmio_base) {
+                log_warn(
+                    "STORAGE",
+                    838,
+                    "xHCI owned by USB input; mass storage on it not probed",
+                );
+                continue;
+            }
         }
 
         let kind = detected_kind(detected);

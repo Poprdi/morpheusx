@@ -38,6 +38,12 @@ extern "win64" {
         status_buf_phys: u64,
         desc_idx: u16,
     ) -> u32;
+    fn asm_virtio_blk_submit_flush(
+        vq: *mut VirtqueueState,
+        header_buf_phys: u64,
+        status_buf_phys: u64,
+        desc_idx: u16,
+    ) -> u32;
     fn asm_virtio_blk_poll_complete(vq: *mut VirtqueueState, result: *mut BlkPollResult) -> u32;
     #[allow(dead_code)]
     fn asm_virtio_blk_notify(vq: *mut VirtqueueState);
@@ -191,6 +197,25 @@ struct InFlightRequest {
 /// Maximum in-flight requests (queue_size / 3 since each request uses 3 descriptors)
 const MAX_IN_FLIGHT: usize = 32;
 
+/// Request id reserved for the driver's own synchronous flush.
+const FLUSH_REQUEST_ID: u32 = u32::MAX;
+
+/// Upper bound on a flush when the TSC rate is unknown (`tsc_freq == 0`).
+const FLUSH_SPIN_LIMIT: u64 = 1 << 36;
+
+/// Logical geometry from the config space. `capacity` is always in 512-byte
+/// units and so is the request `sector` field (VirtIO 1.2 §5.2.4, §5.2.6),
+/// whatever `blk_size` is. Returns `(logical_blocks, block_size, units)` with
+/// `units` 512-byte sectors per logical block, or `None` for a block size the
+/// adapter cannot address (not a power of two in 512..=64 KiB).
+pub fn logical_geometry(capacity_512: u64, blk_size: u32) -> Option<(u64, u32, u32)> {
+    if !(512..=65536).contains(&blk_size) || !blk_size.is_power_of_two() {
+        return None;
+    }
+    let units = blk_size / 512;
+    Some((capacity_512 / units as u64, blk_size, units))
+}
+
 /// VirtIO block device driver.
 #[allow(dead_code)]
 pub struct VirtioBlkDriver {
@@ -216,6 +241,10 @@ pub struct VirtioBlkDriver {
     headers_phys: u64,
     /// Status physical/bus address (for DMA descriptors)
     status_phys: u64,
+    /// 512-byte request sectors per logical block.
+    units_per_block: u32,
+    /// TSC ticks per second for the flush timeout; 0 = unknown.
+    tsc_freq: u64,
 }
 
 impl VirtioBlkDriver {
@@ -293,15 +322,21 @@ impl VirtioBlkDriver {
         );
 
         let capacity = asm_virtio_blk_read_capacity(mmio_base);
-        let sector_size = if our_features & VIRTIO_BLK_F_BLK_SIZE != 0 {
+        let blk_size = if our_features & VIRTIO_BLK_F_BLK_SIZE != 0 {
             asm_virtio_blk_read_blk_size(mmio_base)
         } else {
             512
         };
+        let Some((total_sectors, sector_size, units_per_block)) =
+            logical_geometry(capacity, blk_size)
+        else {
+            asm_virtio_set_status(mmio_base, VIRTIO_STATUS_FAILED);
+            return Err(VirtioBlkInitError::InvalidConfig);
+        };
         let read_only = device_features & VIRTIO_BLK_F_RO != 0;
 
         let info = BlockDeviceInfo {
-            total_sectors: capacity,
+            total_sectors,
             sector_size,
             max_sectors_per_request: 128, // Conservative default
             read_only,
@@ -338,6 +373,8 @@ impl VirtioBlkDriver {
             status_cpu: config.status_cpu as *mut u8,
             headers_phys: config.headers_phys,
             status_phys: config.status_phys,
+            units_per_block,
+            tsc_freq: 0,
         })
     }
 
@@ -351,7 +388,7 @@ impl VirtioBlkDriver {
     pub unsafe fn new_with_transport(
         transport: VirtioTransport,
         config: VirtioBlkConfig,
-        _tsc_freq: u64,
+        tsc_freq: u64,
     ) -> Result<Self, VirtioBlkInitError> {
         // Validate config
         if config.queue_size < 3 || config.queue_size > 256 {
@@ -415,15 +452,21 @@ impl VirtioBlkDriver {
         );
 
         let capacity = transport.read_blk_capacity();
-        let sector_size = if our_features & VIRTIO_BLK_F_BLK_SIZE != 0 {
+        let blk_size = if our_features & VIRTIO_BLK_F_BLK_SIZE != 0 {
             transport.read_blk_size()
         } else {
             512
         };
+        let Some((total_sectors, sector_size, units_per_block)) =
+            logical_geometry(capacity, blk_size)
+        else {
+            transport.set_status(VIRTIO_STATUS_FAILED);
+            return Err(VirtioBlkInitError::InvalidConfig);
+        };
         let read_only = device_features & VIRTIO_BLK_F_RO != 0;
 
         let info = BlockDeviceInfo {
-            total_sectors: capacity,
+            total_sectors,
             sector_size,
             max_sectors_per_request: 128, // Conservative default
             read_only,
@@ -460,6 +503,8 @@ impl VirtioBlkDriver {
             status_cpu: config.status_cpu as *mut u8,
             headers_phys: config.headers_phys,
             status_phys: config.status_phys,
+            units_per_block,
+            tsc_freq,
         })
     }
 
@@ -541,9 +586,9 @@ impl BlockDriver for VirtioBlkDriver {
         let result = unsafe {
             asm_virtio_blk_submit_read(
                 &mut self.queue,
-                sector,
+                sector * self.units_per_block as u64,
                 buffer_phys,
-                num_sectors as u64,
+                num_sectors as u64 * self.units_per_block as u64,
                 self.header_phys(slot_idx as usize),
                 self.status_phys(slot_idx as usize),
                 desc_idx,
@@ -606,9 +651,9 @@ impl BlockDriver for VirtioBlkDriver {
         let result = unsafe {
             asm_virtio_blk_submit_write(
                 &mut self.queue,
-                sector,
+                sector * self.units_per_block as u64,
                 buffer_phys,
-                num_sectors as u64,
+                num_sectors as u64 * self.units_per_block as u64,
                 self.header_phys(slot_idx as usize),
                 self.status_phys(slot_idx as usize),
                 desc_idx,
@@ -669,16 +714,61 @@ impl BlockDriver for VirtioBlkDriver {
         self.transport.notify_queue(0); // queue 0 for VirtIO-blk
     }
 
+    /// Durability barrier: `Ok` only once every write completed before the call
+    /// is on stable storage (VirtIO 1.2 §5.2.6.2). FLUSH is negotiated whenever
+    /// offered (the device may then cache writes); a device that does not offer
+    /// it promises nothing about completed writes, so durability is `Unsupported`.
     fn flush(&mut self) -> Result<(), BlockError> {
-        // VirtIO-blk flush requires a special 2-descriptor chain (header + status, no data).
-        // Our ASM submit_write expects a 3-descriptor chain and doesn't handle 0-sector writes.
-        // For now, return Ok() - writes are synchronous and QEMU will sync on exit.
-        // TODO: Implement proper flush with dedicated ASM function for 2-descriptor chains.
-        //
-        // Note: Even without explicit flush, VirtIO-blk writes are durable once
-        // the device returns completion status 0. The flush command is mainly
-        // needed for volatile write caches which QEMU doesn't use by default.
-        Ok(())
+        if self.features & VIRTIO_BLK_F_FLUSH == 0 {
+            return Err(BlockError::Unsupported);
+        }
+        let (desc_idx, slot_idx) = self.alloc_desc_set().ok_or(BlockError::QueueFull)?;
+        let slot = slot_idx as usize;
+        // SAFETY: slot < MAX_IN_FLIGHT; status_cpu spans MAX_IN_FLIGHT bytes of the driver's owned DMA region.
+        unsafe { ptr::write_volatile(self.status_cpu.add(slot), 0xFF) };
+        // SAFETY: self.queue is the driver's live VirtqueueState; desc_idx/slot came from
+        // alloc_desc_set(); the header/status phys addrs are this slot's DMA slots.
+        let queued = unsafe {
+            asm_virtio_blk_submit_flush(
+                &mut self.queue,
+                self.header_phys(slot),
+                self.status_phys(slot),
+                desc_idx,
+            )
+        };
+        if queued != 0 {
+            return Err(BlockError::QueueFull);
+        }
+        self.in_flight[slot] = InFlightRequest {
+            request_id: FLUSH_REQUEST_ID,
+            desc_idx,
+            active: true,
+        };
+        self.notify();
+
+        let limit = if self.tsc_freq != 0 {
+            self.tsc_freq.saturating_mul(30)
+        } else {
+            FLUSH_SPIN_LIMIT
+        };
+        // SAFETY: RDTSC has no memory effects.
+        let start = unsafe { core::arch::x86_64::_rdtsc() };
+        loop {
+            if let Some(c) = self.poll_completion() {
+                if c.request_id == FLUSH_REQUEST_ID {
+                    return if c.status == VIRTIO_BLK_S_OK {
+                        Ok(())
+                    } else {
+                        Err(BlockError::IoError)
+                    };
+                }
+            }
+            // SAFETY: RDTSC has no memory effects.
+            if unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) > limit {
+                return Err(BlockError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -704,3 +794,23 @@ impl BlockDriverInit for VirtioBlkDriver {
 // regions; construction hands off exclusive ownership to the kernel's single driver instance,
 // and this bring-up is single-threaded so no other owner can access the device concurrently.
 unsafe impl Send for VirtioBlkDriver {}
+
+#[cfg(test)]
+mod tests {
+    use super::logical_geometry;
+
+    #[test]
+    fn capacity_is_converted_from_512_byte_units() {
+        // 14 MiB medium: config `capacity` is 28672 512-byte sectors either way.
+        assert_eq!(logical_geometry(28672, 512), Some((28672, 512, 1)));
+        assert_eq!(logical_geometry(28672, 4096), Some((3584, 4096, 8)));
+    }
+
+    #[test]
+    fn unaddressable_block_sizes_are_rejected() {
+        assert_eq!(logical_geometry(28672, 0), None);
+        assert_eq!(logical_geometry(28672, 256), None);
+        assert_eq!(logical_geometry(28672, 1536), None);
+        assert_eq!(logical_geometry(28672, 1 << 17), None);
+    }
+}

@@ -162,6 +162,12 @@ Found by reading the tree on 2026-12-13.
 - The buddy allocator handles blocks up to 256 GiB, so guest RAM can be large
   contiguous runs mapped with 2 MiB and 1 GiB pages.
 - Kernel threads exist and NMI already runs on its own stack.
+- The scheduler had defects that rung 1 must fix first. Their status as of
+  2026-12-18 is in `docs/virt-rung1-enter-guest.md` section 3.0: reaping
+  was moved out of the timer tick and the tick's call alignment was fixed,
+  both checked at runtime; the timer still runs on the interrupted
+  thread's stack, the heap lock still does not mask interrupts, and kernel
+  threads still cannot be cleaned up.
 - `rdmsr`/`wrmsr` exist only as private copies in `cpu/per_cpu.rs`,
   `cpu/apic.rs` and `platform.rs`. They need one shared home.
 - The host saves FPU state with FXSAVE only and never sets `CR4.OSXSAVE`.
@@ -202,6 +208,32 @@ Found by reading the tree on 2026-12-13.
   like ours. The Intel rung is the first required contact with real silicon.
   **(call)** A bare-metal run on a spare AMD board at rung 8 is worth doing
   if one is at hand, but it is not a gate.
+- **Vendor gates.** Every SVM-only or VT-x-only path is gated per vendor,
+  and a pass on one vendor is no evidence for the other. A pass under
+  nested KVM is evidence about KVM's emulation, not silicon. Each rung
+  records which vendor and which host (nested KVM or bare metal) its proof
+  ran on.
+- **Model-checking limits.** Host tests, loom or Kani runs check the code
+  or model they are given: a lock protocol or an allocator in isolation,
+  under the interleavings the tool explores and the assumptions it is fed.
+  They say nothing about interrupt masking, the asm entry paths, real
+  preemption, the compiled image or other subsystems taking the same
+  locks. A model of the scheduler is not verification of the kernel; any
+  claim about the kernel needs a run on a booted image.
+- **Cross-cutting coverage.** Bugs between subsystems fall through
+  per-subsystem tests. Example: the tick reaped processes, the reaper took
+  the storage lock, and a preempted storage-lock holder then deadlocked the
+  tick with interrupts off. No storage or scheduler test alone could see
+  it. Owner: the scheduler owner, together with the owner of the other
+  subsystem. Each lock that a preemptible holder can own gets a booted
+  check that preempts a holder and then drives every interrupt-context or
+  interrupts-off path that could take it; the reaper x storage lock x
+  interrupt case is the first. Each rung lists the new interactions it
+  creates (vCPU threads with the reaper, device callbacks with the VM
+  lock, and so on) and names who covers them.
+- **Owners.** Every gate (host tests, matrix suites, CI greps, image
+  checks, soak) has a named owner role in the rung's plan, who keeps it
+  green and decides whether it may be loosened.
 
 ## 7. The ladder
 

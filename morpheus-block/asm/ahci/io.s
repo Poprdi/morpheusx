@@ -35,11 +35,12 @@ extern asm_ahci_issue_cmd
 ;   EDX = port_num
 ;   R8  = lba (starting sector)
 ;   R9  = data_buf_phys (physical address of data buffer)
-;   [RSP+40] = num_sectors (number of 512-byte sectors)
+;   [RSP+40] = num_sectors (logical sectors, as in IDENTIFY words 117-118)
 ;   [RSP+48] = cmd_slot (command slot to use, 0-31)
 ;   [RSP+56] = cmd_header_ptr (CPU pointer to this slot's command header)
 ;   [RSP+64] = cmd_table_ptr (CPU pointer to this slot's command table)
 ;   [RSP+72] = cmd_table_phys (physical address of command table)
+;   [RSP+80] = sector_shift (log2 of the logical sector size in bytes)
 ;
 ; Returns:
 ;   EAX = 0 on submit success, 1 if port busy
@@ -89,15 +90,15 @@ asm_ahci_submit_read:
     ; ───────────────────────────────────────────────────────────────────
     ; Build PRDT (single entry for contiguous buffer)
     ; ───────────────────────────────────────────────────────────────────
+    ; Calculate byte count - 1 (logical sectors × sector size)
+    mov     eax, ebx            ; num_sectors
+    mov     ecx, [rsp + 104 + 80]   ; sector_shift
+    shl     eax, cl
+    dec     eax                 ; - 1
+    mov     r8d, eax
     mov     rcx, [rsp]
     add     rcx, 0x80           ; PRDT at cmd_table + 0x80
     mov     rdx, r15            ; data_buf_phys
-    
-    ; Calculate byte count - 1
-    mov     eax, ebx            ; num_sectors
-    shl     eax, 9              ; * 512
-    dec     eax                 ; - 1
-    mov     r8d, eax
     call    asm_ahci_build_prdt
 
     ; ───────────────────────────────────────────────────────────────────
@@ -143,11 +144,12 @@ asm_ahci_submit_read:
 ;   EDX = port_num
 ;   R8  = lba (starting sector)
 ;   R9  = data_buf_phys (physical address of data buffer)
-;   [RSP+40] = num_sectors
+;   [RSP+40] = num_sectors (logical sectors)
 ;   [RSP+48] = cmd_slot
 ;   [RSP+56] = cmd_header_ptr
 ;   [RSP+64] = cmd_table_ptr
 ;   [RSP+72] = cmd_table_phys
+;   [RSP+80] = sector_shift (log2 of the logical sector size in bytes)
 ;
 ; Returns:
 ;   EAX = 0 on submit success
@@ -191,13 +193,14 @@ asm_ahci_submit_write:
     ; ───────────────────────────────────────────────────────────────────
     ; Build PRDT
     ; ───────────────────────────────────────────────────────────────────
+    mov     eax, ebx
+    mov     ecx, [rsp + 104 + 80]   ; sector_shift
+    shl     eax, cl
+    dec     eax
+    mov     r8d, eax
     mov     rcx, [rsp]
     add     rcx, 0x80
     mov     rdx, r15
-    mov     eax, ebx
-    shl     eax, 9
-    dec     eax
-    mov     r8d, eax
     call    asm_ahci_build_prdt
 
     ; ───────────────────────────────────────────────────────────────────

@@ -2,24 +2,40 @@
 # strip ansi from a captured serial log and assert the boot manifest. shared
 # by qemu-e2e.sh and qemu-matrix.sh so the check logic cannot drift.
 #
-# usage: qemu-assert.sh <serial-log> [--smp N] [--expect-reclaim] [--device NAME]... [--label TEXT]
+# usage: qemu-assert.sh <serial-log> [--smp N] [--expect-reclaim] [--device NAME]...
+#                       [--require TEXT]... [--label TEXT]
 # hard checks: MORPHEUSX_BOOT_OK present; none of [MEM] CORRUPT /
 #   [MEM] VALIDATE: corrupt / probable loop / [PANIC] / unexpected [ERR].
+# MORPHEUSX_BOOT_OK is core readiness only: it is printed at the keypress gate,
+#   before /bin/init is loaded, so it is never an init verdict.
 # --smp N: every 'smp (K cpu online)' must have K==N, at least one present.
 # --expect-reclaim: '[MEM] reclaimed pages=0x..' present with value > 0.
-# --device is informational only, never fails. exit: 0 pass / 1 fail / 2 usage.
+# --device NAME: the boot must show that device's evidence; known names:
+#   usb-kbd (phase 9 'usb input (keyboard...' row), e1000e ('[e1000e]' driver
+#   output, only after userspace network activation). Repeatable.
+# --require TEXT: TEXT must occur in a complete (newline-terminated) line, e.g.
+#   an init verdict; the caller must capture through that stage. Repeatable.
+# A truncated last line never counts as evidence.
+# exit: 0 pass / 1 fail (incl. missing device or required evidence) / 2 usage.
 set -euo pipefail
 SELF="$(basename "$0")"
 
 usage() { grep '^#' "$0" | sed 's/^# \{0,1\}//'; }
 
-LOG=""; SMP=""; EXPECT_RECLAIM=0; LABEL=""; DEVICES=()
+usage_err() { echo "$SELF: $*" >&2; exit 2; }
+need_arg() { [[ $# -ge 2 && -n "$2" ]] || usage_err "$1 needs a non-empty argument"; }
+
+LOG=""; SMP=""; EXPECT_RECLAIM=0; LABEL=""; DEVICES=(); REQUIRES=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --smp) SMP="$2"; shift 2;;
+    --smp) need_arg "$@"; [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage_err "--smp needs a positive integer"
+           SMP="$2"; shift 2;;
     --expect-reclaim) EXPECT_RECLAIM=1; shift;;
-    --device) DEVICES+=("$2"); shift 2;;
-    --label) LABEL="$2"; shift 2;;
+    --device) need_arg "$@"
+              case "$2" in usb-kbd|e1000e) ;; *) usage_err "--device $2: no evidence rule";; esac
+              DEVICES+=("$2"); shift 2;;
+    --require) need_arg "$@"; REQUIRES+=("$2"); shift 2;;
+    --label) need_arg "$@"; LABEL="$2"; shift 2;;
     -h|--help) usage; exit 0;;
     -*) echo "$SELF: unknown option $1" >&2; exit 2;;
     *) if [[ -z "$LOG" ]]; then LOG="$1"; else echo "$SELF: extra arg $1" >&2; exit 2; fi; shift;;
@@ -28,10 +44,13 @@ done
 [[ -n "$LOG" ]] || { echo "$SELF: no serial-log given" >&2; exit 2; }
 [[ -f "$LOG" ]] || { echo "$SELF: serial-log not found: $LOG" >&2; exit 2; }
 
-# strip ansi sgr/cursor escapes so every pattern below is a plain fixed string
-CLEAN="$(mktemp)"
-trap 'rm -f "$CLEAN"' EXIT
-sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$LOG" > "$CLEAN"
+# strip ansi sgr/cursor escapes and CRs so every pattern below is a plain fixed string
+CLEAN="$(mktemp)"; LINES="$(mktemp)"
+trap 'rm -f "$CLEAN" "$LINES"' EXIT
+sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r$//' "$LOG" > "$CLEAN"
+# evidence only counts in complete lines: drop an unterminated last line
+cp "$CLEAN" "$LINES"
+if [[ -s "$CLEAN" && -n "$(tail -c1 "$CLEAN")" ]]; then sed -i '$d' "$LINES"; fi
 
 fail=0
 tag="${LABEL:+[$LABEL] }"
@@ -40,8 +59,8 @@ bad()  { echo "  ${tag}FAIL: $*" >&2; fail=1; }
 info() { echo "  ${tag}INFO: $*"; }
 count() { grep -cF "$1" "$CLEAN" || true; }
 
-# boot completion token
-if grep -qF 'MORPHEUSX_BOOT_OK' "$CLEAN"; then pass "MORPHEUSX_BOOT_OK present"
+# core readiness token (kernel core only; init has not run yet at this point)
+if grep -qF 'MORPHEUSX_BOOT_OK' "$LINES"; then pass "core ready: MORPHEUSX_BOOT_OK present (not an init verdict)"
 else bad "MORPHEUSX_BOOT_OK missing"; fi
 
 # free-list corruption tokens must be absent
@@ -81,14 +100,21 @@ if [[ -n "$SMP" ]]; then
   fi
 fi
 
-# device presence is informational only: boot may not probe every device
-for d in "${DEVICES[@]:-}"; do
-  [[ -n "$d" ]] || continue
+# requested devices must show their own evidence, not generic controller noise
+for d in "${DEVICES[@]}"; do
   case "$d" in
-    e1000e)  if grep -qF '[e1000e]' "$CLEAN"; then info "device e1000e: driver output present"; else info "device e1000e: no driver output"; fi;;
-    usb-kbd) if grep -qiE 'xhci|hid' "$CLEAN"; then info "device usb-kbd: xhci/hid output present"; else info "device usb-kbd: no xhci/hid output"; fi;;
-    *) info "device $d: no token rule";;
+    usb-kbd) pat='usb input (keyboard';;
+    e1000e)  pat='[e1000e]';;
   esac
+  if grep -qF "$pat" "$LINES"; then pass "device $d: '$pat' present"
+  else bad "device $d requested but no '$pat' evidence"; fi
+done
+
+# required evidence (e.g. an init verdict) beyond core readiness
+if [[ "${#REQUIRES[@]}" -eq 0 ]]; then info "no init verdict requested (core smoke only)"; fi
+for r in "${REQUIRES[@]}"; do
+  if grep -qF -- "$r" "$LINES"; then pass "required '$r' present"
+  else bad "required '$r' missing (or only in a truncated line)"; fi
 done
 
 if [[ "$fail" -eq 0 ]]; then echo "  ${tag}ALL ASSERTIONS PASSED"; exit 0

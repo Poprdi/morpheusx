@@ -219,6 +219,9 @@ pub unsafe fn sys_thread_detach(tid: u64) -> u64 {
             let same_group = p.is_thread() && p.thread_group_leader == caller_leader;
             if same_group || p.parent_pid == caller_leader {
                 p.detached = true;
+                if p.state == ProcessState::Zombie {
+                    crate::schedular::wait::request_reap();
+                }
                 0
             } else {
                 ESRCH
@@ -227,6 +230,7 @@ pub unsafe fn sys_thread_detach(tid: u64) -> u64 {
         _ => ESRCH,
     };
     PROCESS_TABLE_LOCK.unlock();
+    crate::schedular::reap_deferred();
     r
 }
 

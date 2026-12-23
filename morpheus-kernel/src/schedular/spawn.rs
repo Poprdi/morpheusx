@@ -25,9 +25,9 @@ unsafe fn count_user_processes() -> usize {
     n
 }
 
-/// Lowest free slot at/above 1, reclaiming detached-thread zombies in passing.
+/// Lowest free slot at/above 1. Claimed zombies keep their slot until the
+/// deferred reaper (run by spawn callers before taking the lock) releases it.
 unsafe fn find_free_slot() -> Option<usize> {
-    super::wait::reap_detached_zombies();
     let i = (1..MAX_PROCESSES).find(|&i| process_table()[i].is_none())?;
     super::state::REAPED.clear(i as u32);
     Some(i)
@@ -48,6 +48,7 @@ pub unsafe fn spawn_user_thread(
         return Err("scheduler not initialized");
     }
 
+    super::wait::reap_deferred();
     PROCESS_TABLE_LOCK.lock();
 
     let parent_pid = this_core_pid();
@@ -224,6 +225,7 @@ pub unsafe fn spawn_user_process(
 
     let image = crate::elf::load_elf64(elf_data).map_err(|_| "ELF load failed")?;
 
+    super::wait::reap_deferred();
     PROCESS_TABLE_LOCK.lock();
 
     if count_user_processes() >= MAX_USER_PROCESSES {
@@ -352,7 +354,7 @@ pub unsafe fn destroy_deferred_child(pid: u32) {
         proc.detached = true;
         super::lifecycle::terminate_process_inner(proc, 0, 9);
     }
-    super::wait::reap_detached_zombies();
     PROCESS_TABLE_LOCK.unlock();
     crate::pipe::publish_pending_close_events();
+    super::wait::reap_deferred();
 }
